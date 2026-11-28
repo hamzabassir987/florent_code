@@ -8,6 +8,7 @@
 //        BUF_PER_HEAD (16384) K_PER_HEAD (32) STEPS (400): per-head replay buffers; each of
 //        the STEPS training steps per iteration samples K_PER_HEAD records of every head
 //        (heads weigh equally in the loss). EPOCHS is unused.
+//        LABEL_T (1): labels = softmax(teacher logits / LABEL_T); < 1 sharpens (e.g. 0.3)
 //        EVAL_EVERY (40: every N iterations the student plays EVAL_GAMES greedy
 //        games against the teacher, sides alternating; 0: off) EVAL_GAMES (100)
 //
@@ -140,6 +141,11 @@ int main(int argc, char** argv) {
     const int iters = std::atoi(argv[4]);
     std::vector<std::string> maps(argv + 5, argv + argc);
     const int G = env_int("GAMES", 4), R = env_int("ROUNDS", 40), EPOCHS = env_int("EPOCHS", 2), MB = 256;
+    // label temperature: the student learns softmax(teacher logits / LABEL_T). T < 1 sharpens the
+    // labels (same ranks, wider margins): the greedy bot then keeps the teacher's choice through
+    // int8 rounding even where the teacher is close to a tie. Default 1 (the teacher as is).
+    const double LABEL_T = std::max(1e-3, double(env_float("LABEL_T", 1.f)));
+    std::cout << "distill: label temperature " << LABEL_T << std::endl;
     if (std::getenv("THREADS")) torch::set_num_threads(env_int("THREADS", 0));   // default: torch picks (all cores)
     torch::manual_seed(11);
     {
@@ -335,8 +341,9 @@ int main(int argc, char** argv) {
                         auto qv = std::make_shared<std::vector<uint8_t>>(pd.q.size());
                         for (size_t i = 0; i < pd.q.size(); i++) (*qv)[i] = uint8_t(pd.q[i]);
                         HeadRec hr; hr.policy = P_BUILDER; hr.q = qv; hr.mask = gm; hr.tlog.assign(2, 0.f);
-                        const double mx = std::max(tg[0], tg[1]), z = std::exp(tg[0] - mx) + std::exp(tg[1] - mx);
-                        for (int i = 0; i < 2; i++) hr.tlog[i] = float(double(tg[i]) - mx - std::log(z));
+                        const double g0 = tg[0] / LABEL_T, g1 = tg[1] / LABEL_T;
+                        const double mx = std::max(g0, g1), z = std::exp(g0 - mx) + std::exp(g1 - mx);
+                        hr.tlog[0] = float(g0 - mx - std::log(z)); hr.tlog[1] = float(g1 - mx - std::log(z));
                         ghr[gi].push_back({GATE_H, std::move(hr)});
                         if (place) { m.act(pd.a, pd.gb); nsamp_g[gi]++; gs[gi].pos++; continue; }
                     }
@@ -375,9 +382,10 @@ int main(int argc, char** argv) {
                         for (auto& hm : smp.heads) {
                             const int head = hm.first, n = HEAD_SIZE[head], off = head_offset(pd.p, head);
                             HeadRec hr; hr.policy = pd.p; hr.q = qv; hr.mask = hm.second; hr.tlog.assign(n, -1e9f);
-                            double mx = -1e30; for (int i = 0; i < n; i++) if (hm.second[i]) mx = std::max(mx, double(tl[off + i]));
-                            double z = 0; for (int i = 0; i < n; i++) if (hm.second[i]) z += std::exp(double(tl[off + i]) - mx);
-                            for (int i = 0; i < n; i++) if (hm.second[i]) hr.tlog[i] = float(double(tl[off + i]) - mx - std::log(z));
+                            // label = softmax(teacher logits / LABEL_T): T < 1 sharpens (same ranks, wider margins)
+                            double mx = -1e30; for (int i = 0; i < n; i++) if (hm.second[i]) mx = std::max(mx, double(tl[off + i]) / LABEL_T);
+                            double z = 0; for (int i = 0; i < n; i++) if (hm.second[i]) z += std::exp(double(tl[off + i]) / LABEL_T - mx);
+                            for (int i = 0; i < n; i++) if (hm.second[i]) hr.tlog[i] = float(double(tl[off + i]) / LABEL_T - mx - std::log(z));
                             ghr[gi].push_back({head, std::move(hr)});
                         }
                     }
