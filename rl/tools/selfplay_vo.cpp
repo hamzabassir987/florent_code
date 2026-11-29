@@ -3,6 +3,10 @@
 //
 //   selfplay_vo MODEL.pt GAMES MAP [MAP...]
 //
+// OPP=OTHER.pt: MODEL plays OTHER instead of itself (MODEL is team A in even
+// games, team B in odd ones; the summary counts MODEL's wins). GREEDY=1: argmax
+// actions (as the trainers' evals) instead of sampling.
+//
 // env: ROUNDS (from the entropy file's game_rounds, else 400), GEN (entropy
 // file's map_gen share; 0 = only the given maps), SEED (1), ENTROPY_FILE.
 // Per game: Voltium ore tiles on the map (after limit_ore), harvesters built on
@@ -28,6 +32,9 @@ int main(int argc, char** argv) {
     Teacher net;
     torch::load(net, argv[1], torch::Device(torch::kCPU));
     net->to(dev); net->eval();
+    Teacher opp_net{nullptr};
+    if (const char* op = std::getenv("OPP")) { opp_net = Teacher(); torch::load(opp_net, op, torch::Device(torch::kCPU)); opp_net->to(dev); opp_net->eval(); }
+    const bool GREEDY = std::getenv("GREEDY") && std::atoi(std::getenv("GREEDY")) != 0;
     torch::NoGradGuard ng;
     const int N = std::atoi(argv[2]);
     std::vector<std::string> maps(argv + 3, argv + argc);
@@ -40,6 +47,7 @@ int main(int argc, char** argv) {
     std::uniform_real_distribution<float> U(0.f, 1.f);
 
     Chooser sample = [&](int, const float* l, const std::vector<uint8_t>& m, float& lp) {
+        if (GREEDY) return argmax_choice(l, m, lp);
         double mx = -1e30;
         for (size_t i = 0; i < m.size(); i++) if (m[i]) mx = std::max(mx, double(l[i]));
         std::vector<double> p(m.size(), 0.0); double z = 0;
@@ -49,14 +57,15 @@ int main(int argc, char** argv) {
         lp = float(std::log(p[c] / z));
         return c;
     };
+    Teacher* cur = &net;
     auto logits = [&](int p, const std::vector<float>& obs) {
         auto t = torch::from_blob(const_cast<float*>(obs.data()), {1, long(obs.size())}, torch::kFloat32).clone().to(dev);
-        auto o = net->logits(p, t).to(torch::kCPU).contiguous();
+        auto o = (*cur)->logits(p, t).to(torch::kCPU).contiguous();
         return std::vector<float>(o.data_ptr<float>(), o.data_ptr<float>() + o.size(1));
     };
 
     long tot_vo_tiles = 0, tot_vharv = 0, tot_vo = 0, games_with_vharv = 0, games_with_vo_tiles = 0;
-    long tot_gate = 0, tot_place = 0, tot_sent = 0;
+    long tot_gate = 0, tot_place = 0, tot_sent = 0, mw = 0, ow = 0, mti = 0, oti = 0;
     std::cout << "game  map            vo_tiles  vo_harv A/B  vo_collected A/B  ammo A/B  gate calls/places  sentinels  winner\n";
     for (int gi = 0; gi < N; gi++) {
         Match m;
@@ -79,6 +88,7 @@ int main(int argc, char** argv) {
             for (int a : m.acting_units()) {
                 if (a >= int(m.game.ents.size()) || !m.game.ents[a].alive) continue;
                 const int type = m.game.ents[a].type, team = m.game.ents[a].team;
+                cur = (opp_net && team != (gi & 1)) ? &opp_net : &net;
                 if (type == fe::SPIKE || type == fe::SENTINEL) {
                     const bool first = !m.memories.count(a); m.observe(a); Candidate c;
                     if (spike_action(m.game, a, c, first)) m.act(a, c);
@@ -126,12 +136,16 @@ int main(int argc, char** argv) {
                   << std::setw(12) << T[0].vo_collected << "/" << T[1].vo_collected
                   << std::setw(8) << T[0].ammo << "/" << T[1].ammo
                   << std::setw(12) << gate << "/" << place << std::setw(9) << sent[0] << "/" << sent[1]
-                  << "  " << m.game.winner << " (round " << m.game.round << ")\n";
+                  << "  " << m.game.winner << " (round " << m.game.round << ") ti " << T[0].ti_collected << "/" << T[1].ti_collected << (opp_net ? ((gi & 1) ? "  [MODEL=B]" : "  [MODEL=A]") : "") << "\n";
         tot_vo_tiles += vo_tiles; tot_vharv += vharv[0] + vharv[1]; tot_vo += T[0].vo_collected + T[1].vo_collected;
         games_with_vharv += (vharv[0] + vharv[1]) > 0; games_with_vo_tiles += vo_tiles > 0;
+        if (opp_net) { const int mt = gi & 1; mw += m.game.winner == mt; ow += m.game.winner == 1 - mt;
+                       mti += T[mt].ti_collected; oti += T[1 - mt].ti_collected; }
         tot_gate += gate; tot_place += place; tot_sent += sent[0] + sent[1];
     }
     std::cout << "\n" << N << " games: maps with Voltium ore " << games_with_vo_tiles << ", mean Vo tiles " << double(tot_vo_tiles) / N
               << "\nVoltium harvesters built " << tot_vharv << " (in " << games_with_vharv << " games), Voltium collected " << tot_vo
+              << (opp_net ? "\nMODEL (A in even games) vs OPP: MODEL wins " + std::to_string(mw) + ", OPP wins " + std::to_string(ow)
+                            + ", mean Ti collected MODEL " + std::to_string(mti / N) + " OPP " + std::to_string(oti / N) : std::string())
               << "\nsentinel gate calls " << tot_gate << ", places " << tot_place << ", sentinels built " << tot_sent << "\n";
 }
