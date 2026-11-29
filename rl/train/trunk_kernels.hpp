@@ -20,8 +20,8 @@ void trunk_backward(const uint8_t* x, long n, const float* flat, const float* go
 const char* trunk_last_error();   // nullptr if none
 
 // ---- the critic's spatial part (critic_kernels.cu)
-#define CRITIC_IN_CH 29         // fe::CRITIC_CH
-#define CRITIC_FLAT 15360       // flat parameter vector length
+#define CRITIC_IN_CH 36         // fe::CRITIC_CH
+#define CRITIC_FLAT 15584       // flat parameter vector length (CRITIC_IN_CH * 32 + 32 + 3 * 4800)
 #define CRITIC_SCRATCH 33536    // backward scratch floats per CTA
 #define CRITIC_OUT 288          // 32 x 3 x 3
 // CTAs of the backward: it needs grid * CRITIC_SCRATCH scratch floats and

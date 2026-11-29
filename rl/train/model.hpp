@@ -75,11 +75,11 @@ inline std::vector<int64_t> actor_huge() { return {10, 11}; }
 // critic: round, ammo and scale per team, rounds left (x4) | Ti, Vo per team,
 // Ti / Vo collected per team, Ti collected A - B, Ti stored A - B (x6)
 inline std::vector<int64_t> critic_big() {
-    const int e = fe::CRITIC_SCALARS - fe::CRITIC_EXTRA;
+    const int e = fe::CRITIC_BASE;
     return {0, 3, 4, 8, 9, e};
 }
 inline std::vector<int64_t> critic_huge() {
-    const int e = fe::CRITIC_SCALARS - fe::CRITIC_EXTRA;
+    const int e = fe::CRITIC_BASE;
     return {1, 2, 6, 7, e + 1, e + 2, e + 3, e + 4, e + 5, e + 6};
 }
 // The single-scale scalars: (index, scale). Scalars with scale 0 are dropped.
@@ -95,6 +95,18 @@ inline void single_scalars(const torch::Tensor& scale, const std::vector<int64_t
 inline torch::Tensor critic_single_scale() {
     std::vector<float> s(fe::CRITIC_SCALARS, 1.f / 10.f);    // entity counts per team and type
     s[5] = s[10] = 1.f / 50.f;                               // units per team
+    s[fe::CRITIC_CORE_HP] = s[fe::CRITIC_CORE_HP + 1] = 1.f / 500.f;   // core HP per team
+    return torch::tensor(s);
+}
+// Fixed scale of the critic's board channels (a constant, not a checkpoint
+// buffer): one-hots 1, the entity state channels to ~0..1. Folded into the stem
+// weights (spatial_flat, fused kernel) or applied to the input (plain path).
+inline torch::Tensor critic_channel_scale() {
+    std::vector<float> s(fe::CRITIC_CH, 1.f);
+    s[fe::CC_BHP + 0] = s[fe::CC_BHP + 1] = 1.f / 100.f;    // HP %
+    s[fe::CC_BHP + 2] = 1.f / 8.f;                           // direction
+    s[fe::CC_BHP + 3] = s[fe::CC_BHP + 4] = s[fe::CC_BHP + 5] = 1.f / 4.f;   // cooldowns
+    s[fe::CC_BHP + 6] = 1.f / 4.f;                           // held resource (Res code 1 / 4)
     return torch::tensor(s);
 }
 
@@ -234,9 +246,10 @@ struct CriticImpl : torch::nn::Module {
     torch::Tensor forward(torch::Tensor spatial, torch::Tensor scalars) {
         return head(spatial_out(spatial), scalars);
     }
-    torch::Tensor spatial_out(torch::Tensor spatial) {             // [B, 29, 48, 48] -> [B, 288]
+    torch::Tensor spatial_out(torch::Tensor spatial) {             // [B, CRITIC_CH, 48, 48] raw -> [B, 288]
         static const int POOL[3] = {2, 2, 4};
-        auto h = stem->forward(spatial).relu_();
+        auto sc = critic_channel_scale().to(spatial.device()).view({1, fe::CRITIC_CH, 1, 1});
+        auto h = stem->forward(spatial * sc).relu_();
         for (int b = 0; b < 3; b++)
             h = torch::max_pool2d(blocks[b]->as<ResBlock>()->forward(h), {POOL[b], POOL[b]}, {POOL[b], POOL[b]});
         return h.flatten(1);
@@ -248,7 +261,9 @@ struct CriticImpl : torch::nn::Module {
     // the spatial parameters as one vector, in critic_kernels.cu's layout
     torch::Tensor spatial_flat() {
         std::vector<torch::Tensor> v;
-        v.push_back(stem->weight.view({TRUNK_CH, fe::CRITIC_CH}).t().reshape(-1));
+        // the fixed channel scale folded into the stem (the fused kernel reads raw uint8)
+        auto w = stem->weight.view({TRUNK_CH, fe::CRITIC_CH}) * critic_channel_scale().to(stem->weight.device()).view({1, fe::CRITIC_CH});
+        v.push_back(w.t().reshape(-1));
         v.push_back(stem->bias);
         for (auto& m : *blocks) {
             auto* b = m->as<ResBlock>();

@@ -25,6 +25,20 @@ static void load_rec(torch::nn::Module& m, torch::serialize::InputArchive& a, co
             changed++;
             continue;
         }
+        // critic hidden Linear: the new scalars (core HP per team) are the LAST
+        // single features; zero columns go there, before the big / huge blocks
+        if (t.dim() == 2 && old.dim() == 2 && t.size(0) == old.size(0) && t.size(1) > old.size(1)
+            && kv.key() == "weight" && path.find("hidden") != std::string::npos) {
+            const int64_t k = t.size(1) - old.size(1);
+            const int64_t n_single = ScalarFeatures::make(critic_single_scale(), critic_big(), critic_huge()).single_idx.numel();
+            const int64_t pos = int64_t(TRUNK_CH) * 9 + n_single - k;
+            t.zero_();
+            t.narrow(1, 0, pos).copy_(old.narrow(1, 0, pos));
+            t.narrow(1, pos + k, old.size(1) - pos).copy_(old.narrow(1, pos, old.size(1) - pos));
+            std::cout << "  " << path << kv.key() << ": " << old.sizes() << " -> " << t.sizes() << " (" << k << " zero columns at " << pos << ")\n";
+            changed++;
+            continue;
+        }
         std::cerr << "shape mismatch at " << path << kv.key() << ": " << old.sizes() << " vs " << t.sizes() << "\n";
         std::exit(3);
     }
@@ -48,7 +62,7 @@ int main(int argc, char** argv) {
     torch::serialize::InputArchive a;
     a.load_from(argv[1], torch::Device(torch::kCPU));
     load_rec(*net, a, "");
-    std::cout << changed << " stem weight(s) widened to " << fe::ACTOR_CH << " input channels\n";
+    std::cout << changed << " weight(s) widened (actor " << fe::ACTOR_CH << " ch, critic " << fe::CRITIC_CH << " ch)\n";
     torch::save(net, argv[2]);
     std::cout << "saved " << argv[2] << "\n";
 }

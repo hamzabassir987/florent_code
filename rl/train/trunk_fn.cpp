@@ -9,6 +9,7 @@
 #include "trunk_kernels.hpp"
 #include "../../engine/src/obs.hpp"
 static_assert(TRUNK_IN_CH == fe::ACTOR_CH, "trunk_kernels.hpp TRUNK_IN_CH must equal the encoder's ACTOR_CH");
+static_assert(CRITIC_IN_CH == fe::CRITIC_CH, "trunk_kernels.hpp CRITIC_IN_CH must equal the encoder's CRITIC_CH");
 
 namespace florent_rl {
 

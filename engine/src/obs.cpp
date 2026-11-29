@@ -793,14 +793,23 @@ void encode_critic(const Game& g, std::vector<int32_t>& ch, std::vector<int32_t>
             ch[(size_t)(0 + tc) * cs + cell] = 1;
             int b = g.bld[t];
             if (b >= 0) {
-                int bt = g.ents[b].type, tm = g.ents[b].team;
+                const Entity& eb = g.ents[b];
+                int bt = eb.type, tm = eb.team;
                 ch[(size_t)(CC_TERRAIN + (tm == 0 ? 0 : CC_OWN) + bt) * cs + cell] = 1;
+                ch[(size_t)(CC_BHP + 0) * cs + cell] = eb.max_hp ? (100 * eb.hp) / eb.max_hp : 0;
+                ch[(size_t)(CC_BHP + 2) * cs + cell] = eb.dir <= 8 ? eb.dir : 0;
+                ch[(size_t)(CC_BHP + 3) * cs + cell] = bt == HARVESTER ? eb.hcd : eb.acd;
+                ch[(size_t)(CC_BHP + 6) * cs + cell] = (bt == CONVEYOR || bt == SPLITTER) ? eb.stored : 0;
             }
             int u = g.bot[t];
             if (u >= 0) {
-                int tm = g.ents[u].team;
+                const Entity& eu = g.ents[u];
+                int tm = eu.team;
                 ch[(size_t)(CC_TERRAIN + (tm == 0 ? 0 : CC_OWN) + BUILDER) * cs + cell] = 1;
                 ch[(size_t)(CC_TERRAIN + CC_OWN + CC_ENEMY + tm) * cs + cell] = 1;
+                ch[(size_t)(CC_BHP + 1) * cs + cell] = eu.max_hp ? (100 * eu.hp) / eu.max_hp : 0;
+                ch[(size_t)(CC_BHP + 4) * cs + cell] = eu.acd;
+                ch[(size_t)(CC_BHP + 5) * cs + cell] = eu.mcd;
             }
         }
     }
@@ -827,6 +836,10 @@ void encode_critic(const Game& g, std::vector<int32_t>& ch, std::vector<int32_t>
     scalars[e + 4] = g.teams[1].vo_collected;
     scalars[e + 5] = g.teams[0].ti_collected - g.teams[1].ti_collected;   // first tie-break
     scalars[e + 6] = g.teams[0].ti - g.teams[1].ti;                        // third tie-break
+    for (int t = 0; t < 2; t++) {                                          // core HP per team
+        const int c = g.teams[t].core;
+        scalars[CRITIC_CORE_HP + t] = (c >= 0 && c < int(g.ents.size()) && g.ents[c].alive) ? g.ents[c].hp : 0;
+    }
 }
 
 }  // namespace fe

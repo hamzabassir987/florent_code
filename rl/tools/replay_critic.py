@@ -3,7 +3,7 @@
     python rl/tools/replay_critic.py MODEL.pt GAME.replay26 [CRITIC_EVAL] [--rounds-trained 400]
 
 Rebuilds, from the replay alone, the critic's input (fe::encode_critic: board
-one-hots, per team Ti / Vo / ammo / price scale / units, entity counts, rounds
+one-hots, HP / dir / cooldowns / stored planes, core HP, per team Ti / Vo / ammo / price scale / units, entity counts, rounds
 left, collected totals) at the start of every round, runs the C++ critic on it
 (rl/tools/critic_eval.cpp, default build/critic_eval) and prints the value from
 OUR side (the team whose store words carry our bus marker, else team A):
@@ -26,10 +26,15 @@ ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "engine", "tools"))
 from replay import Replay  # noqa: E402
 
-PAD, CH = 48, 29                       # fe::CRITIC_PAD, CRITIC_CH
+PAD, CH = 48, 36                       # fe::CRITIC_PAD, CRITIC_CH
 CC_TERRAIN, CC_OWN = 5, 11
+CC_BHP = 29                            # hp / dir / cooldowns / stored planes
 NTYPES = 11
-SCALARS = 1 + 10 + 2 * NTYPES + 7      # fe::CRITIC_SCALARS
+CORE_HP = 1 + 10 + 2 * NTYPES + 7      # fe::CRITIC_CORE_HP
+SCALARS = CORE_HP + 2                  # fe::CRITIC_SCALARS
+MAX_HP = (40, 500, 25, 40, 30, 40, 20, 20, 30, 30, 5)
+DIR = {d: i for i, d in enumerate(["C", "N", "NE", "E", "SE", "S", "SW", "W", "NW"])}
+STORED = {None: 0, "Ti": 1, "Vo": 4}
 TYPE = {"builder": 0, "core": 1, "gunner": 2, "sentinel": 3, "launcher": 4, "spike": 5,
         "conveyor": 6, "splitter": 7, "harvester": 8, "barrier": 9, "mine": 10}
 SCALE_INC = (20, 0, 20, 20, 10, 10, 1, 1, 5, 1, 1)
@@ -41,7 +46,8 @@ def rows_from_replay(r, max_turns, div):
     """One (spatial bytes, scalars) per round start; round / rounds left divided by div."""
     ents = {}                          # id -> dict(type, team, pos)
     for cid, team, pos in r.cores:
-        ents[cid] = {"type": TYPE["core"], "team": team, "pos": pos}
+        ents[cid] = {"type": TYPE["core"], "team": team, "pos": pos, "hp": MAX_HP[1], "max_hp": MAX_HP[1],
+                     "dir": 0, "stored": 0, "acd": 0, "mcd": 0}
     res = {0: {"ti": 500, "vo": 0, "ammo": 0, "ti_collected": 0, "vo_collected": 0},
            1: {"ti": 500, "vo": 0, "ammo": 0, "ti_collected": 0, "vo_collected": 0}}
     out = []
@@ -64,9 +70,19 @@ def rows_from_replay(r, max_turns, div):
             tiles = [(x + dx, y + dy) for dy in (0, 1) for dx in (0, 1)] if ty == 1 else [(x, y)]
             for xx, yy in tiles:
                 if 0 <= xx < PAD and 0 <= yy < PAD:
-                    sp[(base + ty) * cs + yy * PAD + xx] = 1
+                    cell = yy * PAD + xx
+                    sp[(base + ty) * cs + cell] = 1
+                    hp = min(100, max(0, 100 * e["hp"] // e["max_hp"])) if e["max_hp"] else 0
                     if ty == 0:
-                        sp[(CC_TERRAIN + 2 * CC_OWN + tm) * cs + yy * PAD + xx] = 1
+                        sp[(CC_TERRAIN + 2 * CC_OWN + tm) * cs + cell] = 1
+                        sp[(CC_BHP + 1) * cs + cell] = hp
+                        sp[(CC_BHP + 4) * cs + cell] = min(255, e["acd"])
+                        sp[(CC_BHP + 5) * cs + cell] = min(255, e["mcd"])
+                    else:
+                        sp[(CC_BHP + 0) * cs + cell] = hp
+                        sp[(CC_BHP + 2) * cs + cell] = e["dir"]
+                        sp[(CC_BHP + 3) * cs + cell] = min(255, e["acd"])
+                        sp[(CC_BHP + 6) * cs + cell] = e["stored"]
         sc = [0] * SCALARS
         sc[0] = int(t / div)
         for tm in (0, 1):
@@ -80,12 +96,26 @@ def rows_from_replay(r, max_turns, div):
         sc[e + 3], sc[e + 4] = res[0]["vo_collected"], res[1]["vo_collected"]
         sc[e + 5] = res[0]["ti_collected"] - res[1]["ti_collected"]
         sc[e + 6] = res[0]["ti"] - res[1]["ti"]
+        for e in ents.values():
+            if e["type"] == 1:
+                sc[CORE_HP + e["team"]] = max(0, e["hp"])
         out.append((bytes(sp), sc))
+        for e in ents.values():                    # cooldowns tick down once per round
+            e["acd"] = max(0, e["acd"] - 1)
+            e["mcd"] = max(0, e["mcd"] - 1)
         # apply this round's updates
         for u in ups:
             k = u[0]
             if k == "place" and u[1].get("kind") in TYPE:
-                ents[u[1]["id"]] = {"type": TYPE[u[1]["kind"]], "team": u[1]["team"], "pos": u[1]["pos"]}
+                d = u[1]
+                ents[d["id"]] = {"type": TYPE[d["kind"]], "team": d["team"], "pos": d["pos"],
+                                 "hp": d.get("hp") or MAX_HP[TYPE[d["kind"]]], "max_hp": d.get("max_hp") or MAX_HP[TYPE[d["kind"]]],
+                                 "dir": DIR.get(d.get("dir"), 0), "stored": STORED.get(d.get("stored"), 0),
+                                 "acd": d.get("acd", d.get("cooldown", 0)), "mcd": d.get("mcd", 0)}
+            elif k == "hp" and u[1] in ents:
+                ents[u[1]]["hp"] += u[2]
+            elif k in ("acd", "mcd") and u[1] in ents:
+                ents[u[1]][k] = max(0, u[2])
             elif k == "move" and u[1] in ents:
                 ents[u[1]]["pos"] = u[2]
             elif k == "remove":

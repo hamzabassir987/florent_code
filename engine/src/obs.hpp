@@ -177,13 +177,22 @@ constexpr int CC_TERRAIN = 5;        // empty, wall, ore_ti, ore_vo, void
 constexpr int CC_OWN = 11;           // own (team 0 of the encoder call) entity one-hot
 constexpr int CC_ENEMY = 11;
 constexpr int CC_OCC = 2;            // builder bots
-constexpr int CRITIC_CH = CC_TERRAIN + CC_OWN + CC_ENEMY + CC_OCC;   // 29
+// entity state on its tile (the critic sees every entity, hidden mines included):
+// building HP %, builder HP %, building direction (0..8), building cooldown
+// (turret / launcher / spike action cooldown, harvester output timer), builder
+// action / move cooldown, the resource a conveyor / splitter holds (Res code)
+constexpr int CC_STATE = 7;
+constexpr int CC_BHP = CC_TERRAIN + CC_OWN + CC_ENEMY + CC_OCC;   // 29: first state channel
+constexpr int CRITIC_CH = CC_BHP + CC_STATE;                       // 36
 constexpr int CRITIC_SPATIAL = CRITIC_CH * CRITIC_PAD * CRITIC_PAD;
 // round, 5 per team (Ti, Vo, ammo, scale, units), entity counts per team and
 // type, then what decides a game at the round limit: rounds left, Ti / Vo
 // collected per team, and the A - B differences of Ti collected and Ti stored.
 constexpr int CRITIC_EXTRA = 7;
-constexpr int CRITIC_SCALARS = 1 + 10 + 2 * NTYPES + CRITIC_EXTRA;
+constexpr int CRITIC_BASE = 1 + 10 + 2 * NTYPES;   // first of the CRITIC_EXTRA scalars
+// then each team's core HP (0 once destroyed)
+constexpr int CRITIC_CORE_HP = CRITIC_BASE + CRITIC_EXTRA;
+constexpr int CRITIC_SCALARS = CRITIC_CORE_HP + 2;
 
 void encode_critic(const Game& g, std::vector<int32_t>& ch, std::vector<int32_t>& scalars);
 
