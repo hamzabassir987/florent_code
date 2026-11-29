@@ -46,5 +46,9 @@ struct Match {
     // spatial values that had to be clamped.
     long encode_compact(int entity, uint8_t* sp, int16_t* sc);
     std::vector<int32_t> enc_ch, enc_sc;   // encoder scratch (reused)
+    // A copy to resume later (neural_train's start-state curriculum): the engine,
+    // every unit's fog memory and the team bus; scratch buffers dropped.
+    Match snapshot() const;
+    size_t approx_bytes() const;           // heap held by a snapshot (estimate)
 };
 }

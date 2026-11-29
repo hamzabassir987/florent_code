@@ -58,3 +58,22 @@ sentinel_fire      0.006
 launcher_mode      0.006
 launcher_bot       0.006
 launcher_dest      0.006
+
+# start-state curriculum: shares of new training games that start from a saved
+# mid-game state instead of round 0 (the rest: normal games). Each state is
+# played snap_repeat times; the copies diverge through their own sampling.
+#   snap_event: states where something happened (a sentinel placed, a core under
+#     60% HP, an enemy builder by a core for 3 rounds, a Voltium harvester lost)
+#   snap_swing: the critic's value moved by >= swing_threshold over swing_window
+#     rounds -> the state kept >= swing_lookback rounds before (every snap_every)
+#   snap_mb: memory for the saved states (~0.5 MB each; oldest dropped first).
+#     Swing detection also keeps a state every snap_every rounds of every game
+#     (~1 GB for 200 games at snap_every 20)
+snap_event 0.2
+snap_swing 0.2
+snap_repeat 8
+swing_threshold 0.4
+swing_window 10
+swing_lookback 30
+snap_every 20
+snap_mb 2000

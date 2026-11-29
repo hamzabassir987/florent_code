@@ -55,6 +55,18 @@ struct Knobs {
     float pit_share = 0.15f;   // generated maps: share with a pit
     int eval_every = 50, eval_games = 200;
     bool full_games = false;   // each iteration: fresh games played to the end
+    // start-state curriculum (neural_train): a share of new training games
+    // starts from a saved mid-game state instead of round 0, each state played
+    // snap_repeat times. Event states: a sentinel placed, a core under 60% HP,
+    // an enemy builder next to a core, a Voltium harvester lost. Swing states:
+    // the critic's value moved by >= swing_threshold over swing_window rounds;
+    // the latest state kept at least swing_lookback rounds before it (states are
+    // kept every snap_every rounds of every training game, ~0.5 MB each).
+    float snap_event = 0.f, snap_swing = 0.f;
+    int snap_repeat = 8;
+    float swing_threshold = 0.4f;
+    int swing_window = 10, swing_lookback = 30, snap_every = 20;
+    int snap_mb = 2000;        // the saved states' memory budget (oldest dropped first)
 };
 
 // Ore radius for one game: uniform in ore_radius_min..ore_radius (deterministic in
@@ -84,6 +96,14 @@ inline bool read_entropy_file(const std::string& path, Knobs& k) {
         if (key == "eval_every") { k.eval_every = std::max(0, int(v)); return; }
         if (key == "eval_games") { k.eval_games = std::max(2, int(v)); return; }
         if (key == "full_games") { k.full_games = v != 0; return; }
+        if (key == "snap_event") { k.snap_event = std::clamp(float(v), 0.f, 1.f); return; }
+        if (key == "snap_swing") { k.snap_swing = std::clamp(float(v), 0.f, 1.f); return; }
+        if (key == "snap_repeat") { k.snap_repeat = std::clamp(int(v), 1, 64); return; }
+        if (key == "swing_threshold") { k.swing_threshold = std::max(0.f, float(v)); return; }
+        if (key == "swing_window") { k.swing_window = std::clamp(int(v), 1, 200); return; }
+        if (key == "swing_lookback") { k.swing_lookback = std::clamp(int(v), 0, 300); return; }
+        if (key == "snap_every") { k.snap_every = std::clamp(int(v), 1, 100); return; }
+        if (key == "snap_mb") { k.snap_mb = std::max(0, int(v)); return; }
         for (int h = 0; h < NUM_HEAD_IDS; h++)
             if (key == HEAD_NAMES[h]) { k.head_entropy[h] = float(v); return; }
         std::cerr << "entropy_file: unknown field '" << key << "', ignored\n";

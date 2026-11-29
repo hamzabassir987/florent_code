@@ -51,6 +51,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -166,6 +167,7 @@ struct RoundE {
     float value = 0, reward = 0, adv[2] = {0, 0}, ret0 = 0;
     bool terminal = false;
     int keep = -1;                 // -2: keep at the flush; >= 0: index into the kept value rows
+    int gr = -1; uint64_t uid = 0; // the game round and the game it belongs to (swing detection)
 };
 struct Segment {                    // one game's rounds inside this stretch
     std::vector<RoundE> rounds;
@@ -196,6 +198,47 @@ static const char* CP_NAMES[CP_N] = {"observe", "encode", "pack", "targets+plan"
 #define CPT(v)
 #define CPA(slot, k, t0)
 #endif
+// ---- start-state curriculum: saved mid-game states (entropy_file snap_*).
+// kind 0: event states, 1: critic-swing states. Each is started snap_repeat
+// times (the copies diverge through their own action sampling), then dropped;
+// the oldest go first when the memory budget (snap_mb) is exceeded.
+struct Snap {
+    std::shared_ptr<const Match> m;
+    int kind = 0, uses = 0;
+    size_t bytes = 0;
+    std::string label;             // games.csv kind of the game it came from + what triggered it
+};
+struct SnapBuffer {
+    std::mutex mu;
+    std::deque<Snap> q[2];
+    size_t bytes = 0, cap = 0;
+    long added[2] = {0, 0}, started[2] = {0, 0}, dropped = 0;
+    void add(Snap&& sn) {
+        std::lock_guard<std::mutex> lk(mu);
+        bytes += sn.bytes; added[sn.kind]++;
+        q[sn.kind].push_back(std::move(sn));
+        trim();
+    }
+    void trim() {                  // oldest first, alternating kinds from the larger queue
+        while (bytes > cap && (!q[0].empty() || !q[1].empty())) {
+            auto& d = q[0].size() >= q[1].size() ? q[0] : q[1];
+            bytes -= d.front().bytes; d.pop_front(); dropped++;
+        }
+    }
+    // one use of a random saved state of this kind (false: none)
+    bool take(int kind, std::mt19937_64& rng, std::shared_ptr<const Match>& m, std::string& label) {
+        std::lock_guard<std::mutex> lk(mu);
+        auto& d = q[kind];
+        if (d.empty()) return false;
+        const size_t i = rng() % d.size();
+        m = d[i].m; label = d[i].label; started[kind]++;
+        if (--d[i].uses <= 0) { bytes -= d[i].bytes; d.erase(d.begin() + long(i)); }
+        return true;
+    }
+    size_t count(int kind) { std::lock_guard<std::mutex> lk(mu); return q[kind].size(); }
+};
+static SnapBuffer g_snaps;
+
 struct Slot {
 #ifdef CPU_PROF
     unsigned long long cp[CP_N] = {};
@@ -223,6 +266,19 @@ struct Slot {
     std::vector<ActionLine>* log = nullptr;
     std::string map_path; uint64_t seed = 0;
     std::string kind;                                // for games.csv (see EndStat::kind)
+    // start-state curriculum (training games only)
+    bool snap_ok = false;                            // new games of this slot may start from a saved state
+    uint64_t uid = 0;                                // the running game's id (slot << 40 | count)
+    uint64_t games_started = 0;
+    std::deque<std::pair<std::pair<uint64_t, int>, std::shared_ptr<const Match>>> ring;   // ((game id, round), state) every snap_every rounds
+    std::vector<Snap> snap_new;                      // event states found this stretch (added after the rollout)
+    int ev_last = -1000;                             // the round of this game's last event state
+    int ev_sent[2] = {0, 0}, ev_vo[2] = {0, 0};      // sentinels / Voltium harvesters per team at the last check
+    bool ev_core_low[2] = {false, false};
+    int ev_raid[2] = {0, 0};                         // consecutive rounds with an enemy builder next to the core
+    std::deque<std::pair<int, float>> vhist;         // (round, value) of this game, for swing detection
+    uint64_t vhist_uid = 0;
+    int swing_last = -1000;
     bool real_maps_only = false;                     // eval: the real maps only
     // outputs
     std::vector<Segment> segs;
@@ -245,7 +301,88 @@ struct Setup {
 
 static void advance(Slot& s, const Setup& S, int stretch, bool restart, bool train);
 
+// Event-state bookkeeping: per team, sentinels and harvesters on Voltium ore.
+static void event_counts(const fe::Game& g, int sent[2], int vo[2]) {
+    sent[0] = sent[1] = vo[0] = vo[1] = 0;
+    for (const auto& e : g.ents) {
+        if (!e.alive || e.team < 0 || e.team > 1) continue;
+        if (e.type == fe::SENTINEL) sent[e.team]++;
+        else if (e.type == fe::HARVESTER && g.inb(e.x, e.y) && g.env[g.idx(e.x, e.y)] == fe::ORE_VO) vo[e.team]++;
+    }
+}
+static void event_baseline(Slot& s) {
+    event_counts(s.m.game, s.ev_sent, s.ev_vo);
+    for (int t = 0; t < 2; t++) {
+        const int c = s.m.game.teams[t].core;
+        const auto& g = s.m.game;
+        s.ev_core_low[t] = c >= 0 && c < int(g.ents.size()) && g.ents[c].alive && g.ents[c].max_hp && 10 * g.ents[c].hp < 6 * g.ents[c].max_hp;
+    }
+    s.ev_raid[0] = s.ev_raid[1] = 0;
+    s.ev_last = s.m.game.round;    // no event state right at the start
+}
+// After a round: did something worth replaying happen? (a sentinel placed, a core
+// down to 60% HP, an enemy builder next to a core for 3 rounds in a row, a
+// Voltium harvester lost).
+// At most one event state per 30 rounds of a game.
+static void check_events(Slot& s) {
+    const fe::Game& g = s.m.game;
+    int sent[2], vo[2];
+    event_counts(g, sent, vo);
+    const char* why = nullptr;
+    for (int t = 0; t < 2 && !why; t++) {
+        if (sent[t] > s.ev_sent[t]) why = "sentinel";
+        else if (vo[t] < s.ev_vo[t]) why = "vo_harvester_lost";
+        const int c = g.teams[t].core;
+        if (why || c < 0 || c >= int(g.ents.size()) || !g.ents[c].alive) continue;
+        const auto& ce = g.ents[c];
+        const bool low = ce.max_hp && 10 * ce.hp < 6 * ce.max_hp;
+        if (low && !s.ev_core_low[t]) why = "core_low";
+        s.ev_core_low[t] = low;
+        bool raider = false;                   // an enemy builder next to the core's 2x2 footprint
+        for (int y = ce.y - 1; y <= ce.y + 2 && !raider; y++)
+            for (int x = ce.x - 1; x <= ce.x + 2 && !raider; x++) {
+                if (!g.inb(x, y)) continue;
+                const int b = g.bot[g.idx(x, y)];
+                raider = b >= 0 && g.ents[b].alive && g.ents[b].team != t;
+            }
+        s.ev_raid[t] = raider ? s.ev_raid[t] + 1 : 0;
+        if (!why && s.ev_raid[t] == 3) why = "raid";
+    }
+    for (int t = 0; t < 2; t++) { s.ev_sent[t] = sent[t]; s.ev_vo[t] = vo[t]; }
+    if (!why || g.round - s.ev_last < 30) return;
+    s.ev_last = g.round;
+    Snap sn;
+    sn.m = std::make_shared<const Match>(s.m.snapshot());
+    sn.kind = 0; sn.bytes = sn.m->approx_bytes();
+    sn.label = std::string(why) + "_" + s.kind;
+    s.snap_new.push_back(std::move(sn));
+}
+
+static bool start_from_snapshot(Slot& s, const Setup& S) {
+    if (!s.snap_ok) return false;
+    const float u = std::uniform_real_distribution<float>(0.f, 1.f)(s.rng);
+    const int kind = u < S.K->snap_event ? 0 : u < S.K->snap_event + S.K->snap_swing ? 1 : -1;
+    if (kind < 0) return false;
+    std::shared_ptr<const Match> sm; std::string label;
+    if (!g_snaps.take(kind, s.rng, sm, label)) return false;
+    if (sm->game.round + 1 >= S.K->game_rounds) return false;   // nothing left to play under the current game length
+    s.m = sm->snapshot();
+    s.m.game.max_turns = S.K->game_rounds;
+    s.map_path = sm->map_path; s.seed = sm->seed;
+    s.kind = (kind == 0 ? "snapev_" : "snapsw_") + label;
+    return true;
+}
+
 static void start_game(Slot& s, const Setup& S) {
+    s.uid = (s.uid & ~0xFFFFFFFFFFull) | (++s.games_started & 0xFFFFFFFFFFull);
+    s.swing_last = -1000;
+    if (start_from_snapshot(s, S)) {
+        s.start_round = 0;
+        s.started = true; s.in_round = false; s.done = false;
+        s.segs.push_back(Segment());
+        event_baseline(s);
+        return;
+    }
     s.m = Match();
     const bool gen = !s.real_maps_only && S.K->map_gen > 0.f && std::uniform_real_distribution<float>(0.f, 1.f)(s.rng) < S.K->map_gen;
     if (gen) {
@@ -273,6 +410,7 @@ static void start_game(Slot& s, const Setup& S) {
     s.m.game.limit_ore(ore_r, ore_seed);
     s.started = true; s.in_round = false; s.done = false;
     s.segs.push_back(Segment());
+    event_baseline(s);
 }
 
 // Advance one game until its next unit needs a forward, the stretch ends
@@ -298,7 +436,14 @@ static void advance(Slot& s, const Setup& S, int stretch, bool restart, bool tra
                 cr.sc = s.m.critic_scalars;
                 cr.seg = int(s.segs.size()) - 1; cr.rnd = int(sg.rounds.size()); cr.boot = false;
                 sg.rounds.push_back(RoundE());
+                sg.rounds.back().gr = s.m.game.round; sg.rounds.back().uid = s.uid;
                 if (u01(s.rng) < S.value_keep) { sg.rounds.back().keep = -2; cr.keep = true; }
+                if (s.snap_ok && S.K->snap_swing > 0.f && s.m.game.round % S.K->snap_every == 0) {
+                    // swing detection needs the state swing_lookback rounds before a swing
+                    s.ring.push_back({{s.uid, s.m.game.round}, std::make_shared<const Match>(s.m.snapshot())});
+                    const size_t keep_n = size_t(2 + (stretch + S.K->swing_lookback + S.K->swing_window + S.K->snap_every) / S.K->snap_every);
+                    while (s.ring.size() > keep_n) s.ring.pop_front();
+                }
                 s.crit.push_back(std::move(cr));
                 CPA(s, CP_CRITIC, tc0);
             }
@@ -357,6 +502,7 @@ static void advance(Slot& s, const Setup& S, int stretch, bool restart, bool tra
             re.terminal = m.game.over;
             // a coin-flip finish is a draw in training: reward 0 for both teams
             if (m.game.over && m.game.win_condition != "coinflip") re.reward = float(m.terminal_reward(0));
+            if (s.snap_ok && S.K->snap_event > 0.f && !m.game.over) check_events(s);
         }
     }
 }
@@ -1469,11 +1615,11 @@ int main(int argc, char** argv) {
 
     const fs::path run_dir = fs::path(out).parent_path().empty() ? fs::path(".") : fs::path(out).parent_path();
     Teacher net, frozen;
-    if (const char* init = std::getenv("INIT")) { torch::load(net, init); std::cout << "train: loaded " << init << std::endl; }
+    if (const char* init = std::getenv("INIT")) { torch::load(net, init, torch::Device(torch::kCPU)); std::cout << "train: loaded " << init << std::endl; }
     copy_model(net, frozen);
     {
         const std::string fp = std::getenv("FROZEN") ? std::getenv("FROZEN") : (run_dir / "frozen.pt").string();
-        if ((std::getenv("FROZEN") || start_iter > 0) && fs::exists(fp)) { torch::load(frozen, fp); std::cout << "train: frozen net from " << fp << std::endl; }
+        if ((std::getenv("FROZEN") || start_iter > 0) && fs::exists(fp)) { torch::load(frozen, fp, torch::Device(torch::kCPU)); std::cout << "train: frozen net from " << fp << std::endl; }
     }
     net->to(dev); frozen->to(dev); frozen->eval();
     torch::save(frozen, (run_dir / "frozen.pt").string());
@@ -1514,6 +1660,7 @@ int main(int argc, char** argv) {
 
     std::vector<Slot> slots(G);
     for (int i = 0; i < G; i++) slots[i].rng.seed(0x5EED0000ull + uint64_t(i) * 7919ull + uint64_t(start_iter) * 104729ull);
+    for (int i = 0; i < G; i++) slots[i].uid = uint64_t(i + 1) << 40;
     long finished = 0, a_wins_all = 0;
 
     for (int it = start_iter + 1; it <= iterations; it++) {
@@ -1532,6 +1679,7 @@ int main(int argc, char** argv) {
             s.decisions = 0; s.oob = 0;
             std::fill(std::begin(s.tried), std::end(s.tried), 0L); std::fill(std::begin(s.refused), std::end(s.refused), 0L);
             s.greedy = false; s.record = true; s.log = nullptr; s.net_of[0] = s.net_of[1] = 0;
+            s.snap_ok = true;
             if (K.full_games) {                     // a fresh game from round 0, played to its end
                 s.start_round = 0;
                 start_game(s, S);
@@ -1552,6 +1700,38 @@ int main(int argc, char** argv) {
             ? play(slots, S, {&net}, dev, /*stretch=*/0, /*restart=*/false, /*train=*/true, &kept, &cstore)
             : play(slots, S, {&net}, dev, R, /*restart=*/true, /*train=*/true, &kept, &cstore);
         if (K.full_games) for (auto& s : slots) s.started = false;   // switching back: start staggered games
+        // ---- start-state curriculum: new event states, then critic swings
+        g_snaps.cap = size_t(K.snap_mb) << 20;
+        long snap_ev_new = 0, snap_sw_new = 0;
+        for (auto& s : slots) {
+            for (auto& sn : s.snap_new) { g_snaps.add(std::move(sn)); snap_ev_new++; }
+            s.snap_new.clear();
+            if (K.snap_swing <= 0.f) { s.ring.clear(); continue; }
+            for (auto& sg : s.segs)
+                for (auto& re : sg.rounds) {
+                    if (re.gr < 0) continue;
+                    if (re.uid != s.vhist_uid) { s.vhist.clear(); s.vhist_uid = re.uid; s.swing_last = -1000; }
+                    s.vhist.push_back({re.gr, re.value});
+                    while (!s.vhist.empty() && s.vhist.front().first < re.gr - K.swing_window) s.vhist.pop_front();
+                    const auto& old = s.vhist.front();
+                    if (old.first > re.gr - K.swing_window || std::fabs(re.value - old.second) < K.swing_threshold) continue;
+                    if (re.gr - s.swing_last < 50) continue;
+                    // the kept state closest to (at or before) swing_lookback rounds before the swing
+                    const int target = re.gr - K.swing_lookback;
+                    const std::shared_ptr<const Match>* best = nullptr; int best_r = INT_MIN;
+                    for (auto& e : s.ring)
+                        if (e.first.first == re.uid && e.first.second <= target && e.first.second > best_r) { best = &e.second; best_r = e.first.second; }
+                    if (!best || best_r < target - K.snap_every) continue;
+                    s.swing_last = re.gr;
+                    Snap sn; sn.m = *best; sn.kind = 1; sn.bytes = sn.m->approx_bytes();
+                    sn.label = "r" + std::to_string(best_r) + "_dv" + std::to_string(int(std::lround(100 * (re.value - old.second))));
+                    g_snaps.add(std::move(sn)); snap_sw_new++;
+                }
+        }
+        if (K.snap_event > 0.f || K.snap_swing > 0.f)
+            std::cout << "  " << lfmt::label("snapshots") << "new " << snap_ev_new << " event / " << snap_sw_new << " swing   saved "
+                      << g_snaps.count(0) << " / " << g_snaps.count(1) << " (" << (g_snaps.bytes >> 20) << " of " << K.snap_mb << " MB)   started (all runs) "
+                      << g_snaps.started[0] << " / " << g_snaps.started[1] << "   dropped " << g_snaps.dropped << std::endl;
         if (g_store.skipped > 0) {
             // the store filled up: record a smaller share from the next rollout on, so
             // what is recorded is spread over the whole rollout (not only its start)
