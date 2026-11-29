@@ -75,7 +75,7 @@ struct CriticFn : torch::autograd::Function<CriticFn> {
 
 torch::Tensor fused_critic(const torch::Tensor& x, const torch::Tensor& flat) {
     TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kUInt8 && x.is_contiguous() && x.dim() == 2 && x.size(1) == CRITIC_IN_CH * 48 * 48,
-                "fused_critic: x must be a contiguous CUDA uint8 [n, 29*48*48]");
+                "fused_critic: x must be a contiguous CUDA uint8 [n, CRITIC_IN_CH*48*48]");
     TORCH_CHECK(flat.is_cuda() && flat.scalar_type() == torch::kFloat32 && flat.numel() == CRITIC_FLAT, "fused_critic: flat");
     return CriticFn::apply(x, flat.contiguous());
 }
