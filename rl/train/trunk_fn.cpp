@@ -5,6 +5,7 @@
 #include <torch/torch.h>
 
 #include <stdexcept>
+#include <cuda_runtime.h>
 
 #include "trunk_kernels.hpp"
 #include "../../engine/src/obs.hpp"
@@ -81,6 +82,77 @@ torch::Tensor fused_critic(const torch::Tensor& x, const torch::Tensor& flat) {
 }
 
 bool fused_trunk_built() { return true; }
+
+bool copy_rows(const void* src, long src_stride, const torch::Tensor& sidx, void* dst, long dst_stride, const torch::Tensor& didx,
+               long row_bytes) {
+    TORCH_CHECK(src_stride % 16 == 0 && dst_stride % 16 == 0 && row_bytes % 16 == 0, "copy_rows: 16-byte rows and strides");
+    TORCH_CHECK(sidx.is_cuda() && didx.is_cuda() && sidx.scalar_type() == torch::kLong && didx.scalar_type() == torch::kLong &&
+                sidx.numel() == didx.numel() && sidx.is_contiguous() && didx.is_contiguous(), "copy_rows: indices");
+    copy_rows16(src, src_stride / 16, sidx.data_ptr<int64_t>(), dst, dst_stride / 16, didx.data_ptr<int64_t>(), sidx.numel(),
+                row_bytes / 16, c10::cuda::getCurrentCUDAStream().stream());
+    check("copy_rows");
+    return true;
+}
+
+bool unpack_rows(const torch::Tensor& ent, const torch::Tensor& off, long n, torch::Tensor& out) {
+    TORCH_CHECK(ent.is_cuda() && off.is_cuda() && out.is_cuda() && ent.scalar_type() == torch::kInt32 && off.scalar_type() == torch::kLong &&
+                out.scalar_type() == torch::kUInt8 && out.is_contiguous() && off.numel() == n + 1 && out.size(0) == n, "unpack_rows: arguments");
+    unpack_rows8(reinterpret_cast<const uint32_t*>(ent.data_ptr<int32_t>()), off.data_ptr<int64_t>(), n, out.data_ptr<uint8_t>(), out.size(1),
+                 c10::cuda::getCurrentCUDAStream().stream());
+    check("unpack_rows");
+    return true;
+}
+void critic_forward_ctas(int n) { critic_set_forward_ctas(n); }
+static RolloutFeat g_roll_feat;
+static RolloutJob* g_roll_jobs = nullptr;
+static size_t g_roll_cap = 0;
+bool rollout_setup(const std::vector<RolloutJobPtrs>& jobs, int hidden, const std::vector<int>& idx, const std::vector<float>& mul,
+                   const std::vector<int>& clamp, float clip, int n_scalars) {
+    TORCH_CHECK(idx.size() == mul.size() && idx.size() == clamp.size() && idx.size() <= ROLLOUT_MAX_FEAT, "rollout_setup: features");
+    TORCH_CHECK(n_scalars <= ROLLOUT_MAX_SC && 32 + idx.size() <= 128 && hidden <= 256, "rollout_setup: sizes");
+    for (auto& j : jobs) TORCH_CHECK(j.L >= 1 && j.L <= 256, "rollout_setup: logits per policy");
+    RolloutFeat f{};
+    f.n = int(idx.size()); f.nsc = n_scalars; f.hidden = hidden; f.clip = clip;
+    for (size_t k = 0; k < idx.size(); k++) { f.idx[k] = idx[k]; f.mul[k] = mul[k]; f.clamp[k] = clamp[k]; }
+    g_roll_feat = f;
+    std::vector<RolloutJob> h(jobs.size());
+    for (size_t k = 0; k < jobs.size(); k++) {
+        h[k].flat = jobs[k].p[0]; h[k].fcw = jobs[k].p[1]; h[k].fcb = jobs[k].p[2]; h[k].ow = jobs[k].p[3]; h[k].ob = jobs[k].p[4];
+        h[k].L = jobs[k].L; h[k].pad = 0;
+    }
+    if (jobs.size() > g_roll_cap) {
+        if (g_roll_jobs) cudaFree(g_roll_jobs);
+        g_roll_cap = jobs.size();
+        if (cudaMalloc(&g_roll_jobs, sizeof(RolloutJob) * g_roll_cap) != cudaSuccess) { g_roll_jobs = nullptr; g_roll_cap = 0; return false; }
+    }
+    auto st = c10::cuda::getCurrentCUDAStream().stream();
+    cudaMemcpyAsync(g_roll_jobs, h.data(), sizeof(RolloutJob) * h.size(), cudaMemcpyHostToDevice, st);
+    cudaStreamSynchronize(st);
+    check("rollout setup");
+    return true;
+}
+bool rollout_launch(const int* sel, const int* job, const int* cnt, const int* dst, long n, const void* h_sp, long sp_stride,
+                    const void* h_sc, long sc_stride, void* d_sp, long dsp_stride, void* d_sc, long dsc_stride, float* h_lg, long lg_stride) {
+    TORCH_CHECK(dsp_stride % 16 == 0, "rollout_launch: device row stride");
+    auto st = c10::cuda::getCurrentCUDAStream().stream();
+    for (long lo = 0; lo < n; lo += ROLLOUT_MAX_ROWS) {
+        RolloutIO io;
+        io.n = std::min<long>(ROLLOUT_MAX_ROWS, n - lo);
+        for (long k = 0; k < io.n; k++) {
+            io.sel[k] = sel[lo + k]; io.job[k] = job[lo + k]; io.cnt[k] = cnt ? cnt[lo + k] : 0;
+            io.dst[k] = (d_sp && dst) ? dst[lo + k] : -1;
+        }
+        io.packed = cnt != nullptr;
+        io.h_sp = static_cast<const uint8_t*>(h_sp); io.sp_stride = sp_stride;
+        io.h_sc = static_cast<const uint8_t*>(h_sc); io.sc_stride = sc_stride;
+        io.d_sp = static_cast<uint8_t*>(d_sp); io.dsp_stride = dsp_stride;
+        io.d_sc = static_cast<uint8_t*>(d_sc); io.dsc_stride = dsc_stride;
+        io.h_lg = h_lg; io.lg_stride = lg_stride; io.jobs = g_roll_jobs;
+        rollout_forward(io, g_roll_feat, st);
+    }
+    check("rollout forward");
+    return true;
+}
 
 torch::Tensor fused_trunk(const torch::Tensor& x, const torch::Tensor& flat) {
     TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kUInt8 && x.is_contiguous() && x.dim() == 2 && x.size(1) == TRUNK_IN_CH * 289,

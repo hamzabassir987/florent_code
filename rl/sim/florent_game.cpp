@@ -31,13 +31,15 @@ void Match::encode_only(int entity, std::vector<float>& out) {
 }
 long Match::encode_compact(int entity, uint8_t* sp, int16_t* sc) {
     fe::encode_actor(game, memories.at(entity), entity, enc_ch, enc_sc);
-    long oob = 0;
+    // branch-free (vectorized): clamp to 0..255, count the values outside
     const int32_t* c = enc_ch.data();
+    int32_t oob32 = 0;
     for (int i = 0; i < fe::ACTOR_SPATIAL; i++) {
-        int32_t v = c[i];
-        if (v < 0 || v > 255) { oob++; v = v < 0 ? 0 : 255; }
-        sp[i] = uint8_t(v);
+        const int32_t v = c[i];
+        oob32 += int32_t(uint32_t(v) > 255u);
+        sp[i] = uint8_t(v < 0 ? 0 : (v > 255 ? 255 : v));
     }
+    const long oob = oob32;
     for (int i = 0; i < fe::ACTOR_SCALARS; i++) {
         int32_t v = enc_sc[i];
         sc[i] = int16_t(v < -32768 ? -32768 : v > 32767 ? 32767 : v);

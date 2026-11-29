@@ -12,25 +12,25 @@ lr 0.0002
 epochs 1
 
 # game_rounds: rounds a training game lasts (1-1000), then decided like round 1000.
-game_rounds 200
+game_rounds 400
 
 # ore_radius: >= 0 moves all ore to random tiles within this distance of each core
 # (mirrored, same Ti/Vo counts); -1 keeps the map's ore. Applies to games started afterwards.
 # ore_radius_min: each game draws its radius in ore_radius_min..ore_radius (-1: fixed ore_radius)
-ore_radius 4
-ore_radius_min -1
+ore_radius 30
+ore_radius_min 6
 
 # map generator (rl/sim/map_gen.hpp): random maps shaped like the real ones,
 # symmetric, with the core distance under control. Eval keeps the real maps.
 # map_gen: share of training games on generated maps (0: real maps only)
 # core_distance / core_distance_min: each generated map draws its gap between the
 #   two cores in core_distance_min..core_distance (max capped at 24, the largest a map
-#   fits); core_distance -1: random 7..21;
+#   fits); core_distance -1: random 6..21;
 #   start small (~8) so fighting is learned early, then raise it
 # pit_share: share of generated maps with a pit (the cores face each other across it)
-map_gen 0
-core_distance_min 4
-core_distance -1
+map_gen 0.8
+core_distance_min 6
+core_distance 24
 pit_share 0.15
 
 # eval: every eval_every iterations, eval_games greedy games against the frozen
@@ -40,21 +40,21 @@ eval_every 50
 eval_games 200
 
 # target entropy per head (defaults 0.008)
-core_spawn         0.008
-core_convert       0.008
-builder_mode       0.008
-builder_move       0.008
-builder_build_type 0.008
-builder_build_tile 0.008
-builder_build_dir  0.008
-builder_attack     0.008
-builder_heal       0.008
-builder_destroy    0.008
-gunner_mode        0.008
-gunner_fire        0.008
-gunner_rotate      0.008
-sentinel_mode      0.008
-sentinel_fire      0.008
-launcher_mode      0.008
-launcher_bot       0.008
-launcher_dest      0.008
+core_spawn         0.006
+core_convert       0.006
+builder_mode       0.006
+builder_move       0.006
+builder_build_type 0.006
+builder_build_tile 0.006
+builder_build_dir  0.006
+builder_attack     0.006
+builder_heal       0.006
+builder_destroy    0.006
+gunner_mode        0.006
+gunner_fire        0.006
+gunner_rotate      0.006
+sentinel_mode      0.006
+sentinel_fire      0.006
+launcher_mode      0.006
+launcher_bot       0.006
+launcher_dest      0.006

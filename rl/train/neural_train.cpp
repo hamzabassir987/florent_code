@@ -55,8 +55,13 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <climits>
 #include <iostream>
 #include <map>
+#include <mutex>
+#include <thread>
+#include <atomic>
+#include <exception>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -66,7 +71,9 @@
 
 #include "../sim/florent_game.hpp"
 #include "../sim/florent_heads.hpp"
+#include "trunk_fn.hpp"
 #include "entropy_file.hpp"
+#include "fused_adam.hpp"
 #include "game_log.hpp"
 #include "../sim/map_gen.hpp"
 #include "model.hpp"
@@ -167,9 +174,32 @@ struct Segment {                    // one game's rounds inside this stretch
 };
 
 // A critic row waiting for its value.
-struct CriticRow { std::vector<uint8_t> sp; std::vector<int32_t> sc; int seg, rnd; bool boot; };
+// A critic board row, packed: entry k = (byte position << 8) | value for its
+// nonzero bytes (the board is ~99% zeros), as the uint8 cast of the encoder's
+// int32 channels; expanded on the device (unpack_rows).
+static void pack_critic(const std::vector<int32_t>& ch, std::vector<uint32_t>& out) {
+    out.clear();
+    const int32_t* c = ch.data();
+    const long n = long(ch.size());
+    for (long i = 0; i < n; i++) { const uint8_t v = uint8_t(c[i]); if (v) out.push_back(uint32_t(i) << 8 | v); }
+}
+struct CriticRow { std::vector<uint32_t> pk; std::vector<int32_t> sc; int seg, rnd; bool boot; bool keep = false; long keep_idx = -1; };
 
+// CPU_PROF build: per-slot rdtsc accumulators of the workers' hot path
+#ifdef CPU_PROF
+#include <x86intrin.h>
+enum { CP_OBSERVE, CP_ENCODE, CP_PACK, CP_TARGETS, CP_CHOICE, CP_GATE, CP_SCRIPTED, CP_ENDROUND, CP_CRITIC, CP_DECIDE, CP_ACT, CP_RECORD, CP_N };
+static const char* CP_NAMES[CP_N] = {"observe", "encode", "pack", "targets+plan", "has_choice", "gate", "spike/sentinel", "end_round", "critic_row", "decide", "act", "record"};
+#define CPT(v) const unsigned long long v = __rdtsc()
+#define CPA(slot, k, t0) (slot).cp[k] += __rdtsc() - (t0)
+#else
+#define CPT(v)
+#define CPA(slot, k, t0)
+#endif
 struct Slot {
+#ifdef CPU_PROF
+    unsigned long long cp[CP_N] = {};
+#endif
     Match m;
     std::mt19937_64 rng;
     bool started = false, done = false, paused = false;
@@ -182,6 +212,9 @@ struct Slot {
     int own_launchers = 0;                           // own launchers it knows of (launcher cap)
     Targets tg;                                      // its target knowledge (turret / convert masks)
     uint8_t* in_sp = nullptr; int16_t* in_sc = nullptr;   // this slot's row of the (pinned) input stage
+    uint32_t* pk = nullptr; int pk_n = 0;                 // fused rollout: its packed input row (mapped) and entry count
+    long store_row = -1;                                  // fused rollout: the sample-store row its input went to (-1: none)
+    long store_skipped = 0;                               // fused rollout: recorded decisions dropped (store full)
     const float* lg = nullptr;                            // its logits row after the forward
     bool recorded = false;                                // the last decision was recorded
     bool gate = false; Candidate gate_build;              // the waiting builder asks the sentinel gate first
@@ -198,6 +231,10 @@ struct Slot {
     std::vector<EndStat> ended;
     long decisions = 0, oob = 0;
     long tried[NUM_KINDS] = {}, refused[NUM_KINDS] = {};
+    double cpu_s = 0;                                // worker time spent on this slot this stretch (PROF_GPU report)
+    // PROF_GPU: where its time goes. t_mark: when its state last changed (ns);
+    // waits: ready -> picked by the GPU thread, picked -> logits, logits -> claimed by a worker
+    long long t_mark = 0; double w_pick = 0, w_gpu = 0, w_worker = 0;
 };
 
 struct Setup {
@@ -253,15 +290,17 @@ static void advance(Slot& s, const Setup& S, int stretch, bool restart, bool tra
             }
             if (stretch > 0 && s.played >= stretch) { s.paused = true; return; }
             if (train) {                              // round start: the critic row of this team-round
+                CPT(tc0);
                 s.m.round_critic();
                 Segment& sg = s.segs.back();
                 CriticRow cr;
-                cr.sp.assign(s.m.critic_channels.begin(), s.m.critic_channels.end());
+                pack_critic(s.m.critic_channels, cr.pk);
                 cr.sc = s.m.critic_scalars;
                 cr.seg = int(s.segs.size()) - 1; cr.rnd = int(sg.rounds.size()); cr.boot = false;
                 sg.rounds.push_back(RoundE());
-                if (u01(s.rng) < S.value_keep) sg.rounds.back().keep = -2;
+                if (u01(s.rng) < S.value_keep) { sg.rounds.back().keep = -2; cr.keep = true; }
                 s.crit.push_back(std::move(cr));
+                CPA(s, CP_CRITIC, tc0);
             }
             s.order = s.m.acting_units(); s.pos = 0; s.in_round = true;
         }
@@ -271,31 +310,46 @@ static void advance(Slot& s, const Setup& S, int stretch, bool restart, bool tra
             if (a >= int(m.game.ents.size()) || !m.game.ents[a].alive) { s.pos++; continue; }
             const int type = m.game.ents[a].type;
             if (type == fe::SPIKE || type == fe::SENTINEL) {                   // deterministic, as deployed
+                CPT(ts0);
                 const bool first = !m.memories.count(a);   // its first turn (no memory yet): fires once
                 m.observe(a);                          // its memory + the team report bus, as every unit
                 Candidate c;
                 if (spike_action(m.game, a, c, first) && m.act(a, c) == fe::OK && s.log) s.log->push_back({m.game.round, m.game.ents[a].id, c});
+                CPA(s, CP_SCRIPTED, ts0);
                 s.pos++; continue;
             }
             const int p = policy_of_type(type);
             if (p < 0) { s.pos++; continue; }
+            CPT(t0);
             m.observe(a);                              // memory updates every turn, as deployed
+            CPA(s, CP_OBSERVE, t0); CPT(t1);
             // encode first: the conveyor planner mask (path channel) is part of has_choice, as in the bot
             const long oob = m.encode_compact(a, s.in_sp, s.in_sc);
+            CPA(s, CP_ENCODE, t1); CPT(t2);
             plan4_from_obs(s.in_sp, s.plan4);
             s.own_launchers = m.memories.at(a).own_count(fe::LAUNCHER);
             targets_from_memory(m.memories.at(a), s.tg);
-            if (!has_choice(m.game, a, s.plan4, s.own_launchers, &s.tg)) { s.pos++; continue; }   // only wait: no forward
+            CPA(s, CP_TARGETS, t2); CPT(t3);
+            const bool choice = has_choice(m.game, a, s.plan4, s.own_launchers, &s.tg);
+            CPA(s, CP_CHOICE, t3);
+            if (!choice) { s.pos++; continue; }   // only wait: no forward
             s.oob += oob;
+            CPT(t4);
+            if (s.pk) s.pk_n = pack_actor_row(s.in_sp, fe::ACTOR_SPATIAL, s.pk);   // fused rollout: only the nonzero bytes cross PCIe
+            CPA(s, CP_PACK, t4);
             s.need = true; s.ent = a; s.policy = p; s.net = s.net_of[m.game.ents[a].team];
             // sentinel gate: a builder that can build an aimed sentinel asks the gate
             // network (P_SENTINEL, on this builder's input) first; "no": a second
             // forward, the builder network, on the same input (play_decision)
+            CPT(t5);
             s.gate = p == P_BUILDER && sentinel_gate(m.game, a, s.plan4, s.own_launchers, &s.tg, s.gate_build);
+            CPA(s, CP_GATE, t5);
             if (s.gate) s.policy = P_SENTINEL;
             return;
         }
+        CPT(te0);
         m.game.end_round();
+        CPA(s, CP_ENDROUND, te0);
         s.played++;
         s.in_round = false;
         if (train) {
@@ -314,17 +368,33 @@ static torch::TensorOptions host_opts(torch::ScalarType t, bool cuda) { return t
 // the float conversion happens on the device (Teacher::value_split). The rows
 // are packed in parallel into pinned memory and uploaded asynchronously (the
 // caller keeps the host tensors alive until the copy has run).
-static void critic_pack(const std::vector<const std::vector<uint8_t>*>& sps, const std::vector<const std::vector<int32_t>*>& scs,
-                        bool cuda, torch::Tensor& hsp, torch::Tensor& hsc) {
-    const long n = long(sps.size());
-    hsp = torch::empty({n, fe::CRITIC_SPATIAL}, host_opts(torch::kUInt8, cuda));
+// The rows' packed entries concatenated (pinned), their offsets [n + 1], and
+// the scalars; the board is expanded on the device (unpack_rows) or here (CPU).
+static void critic_pack(const std::vector<const std::vector<uint32_t>*>& pks, const std::vector<const std::vector<int32_t>*>& scs,
+                        bool cuda, torch::Tensor& hpk, torch::Tensor& hoff, torch::Tensor& hsc) {
+    const long n = long(pks.size());
+    hoff = torch::empty({n + 1}, host_opts(torch::kLong, cuda));
+    long* off = hoff.data_ptr<long>();
+    off[0] = 0;
+    for (long i = 0; i < n; i++) off[i + 1] = off[i] + long(pks[i]->size());
+    hpk = torch::empty({std::max(1L, off[n])}, host_opts(torch::kInt32, cuda));
     hsc = torch::empty({n, fe::CRITIC_SCALARS}, host_opts(torch::kInt32, cuda));
-    uint8_t* a = hsp.data_ptr<uint8_t>(); int32_t* b = hsc.data_ptr<int32_t>();
-    #pragma omp parallel for schedule(static)
+    uint32_t* a = reinterpret_cast<uint32_t*>(hpk.data_ptr<int32_t>()); int32_t* b = hsc.data_ptr<int32_t>();
     for (long i = 0; i < n; i++) {
-        std::memcpy(a + i * fe::CRITIC_SPATIAL, sps[i]->data(), fe::CRITIC_SPATIAL);
+        std::memcpy(a + off[i], pks[i]->data(), sizeof(uint32_t) * pks[i]->size());
         std::memcpy(b + i * fe::CRITIC_SCALARS, scs[i]->data(), sizeof(int32_t) * fe::CRITIC_SCALARS);
     }
+}
+static torch::Tensor critic_unpack(const torch::Tensor& pk, const torch::Tensor& off, long n, torch::Device dev) {
+    auto out = torch::zeros({n, fe::CRITIC_SPATIAL}, torch::TensorOptions().dtype(torch::kUInt8).device(dev));
+    if (dev.is_cuda()) {
+        TORCH_CHECK(unpack_rows(pk, off, n, out), "critic_unpack: CUDA kernels not built");
+        return out;
+    }
+    const uint32_t* e = reinterpret_cast<const uint32_t*>(pk.data_ptr<int32_t>()); const long* o = off.data_ptr<long>();
+    uint8_t* d = out.data_ptr<uint8_t>();
+    for (long i = 0; i < n; i++) for (long k = o[i]; k < o[i + 1]; k++) d[i * fe::CRITIC_SPATIAL + (e[k] >> 8)] = uint8_t(e[k] & 255u);
+    return out;
 }
 
 static int sample_masked(const float* l, const std::vector<uint8_t>& mask, std::mt19937_64& rng, float& lp) {
@@ -348,14 +418,17 @@ static void play_decision(Slot& s, const Setup& S, bool train) {
     auto chooser = [&](int, const float* l, const std::vector<uint8_t>& mk, float& lp) {
         return s.greedy ? argmax_choice(l, mk, lp) : sample_masked(l, mk, s.rng, lp);
     };
+    CPT(td0);
     Decision d = gate ? decide_gate(s.lg + head_offset(P_SENTINEL, HS_MODE), chooser, s.gate_build)
                       : decide(m.game, a, s.lg, chooser, s.plan4, s.own_launchers, &s.tg);
+    CPA(s, CP_DECIDE, td0); CPT(ta0);
     for (auto& c : d.actions) {
         const int k = int(c.kind);
         s.tried[k]++;
         if (m.act(a, c) != fe::OK) { s.refused[k]++; continue; }
         if (s.log) s.log->push_back({m.game.round, m.game.ents[a].id, c});
     }
+    CPA(s, CP_ACT, ta0); CPT(tr0);
     s.decisions++;
     s.recorded = false;
     // only heads with a real choice (2+ legal options) are recorded: a single
@@ -364,7 +437,9 @@ static void play_decision(Slot& s, const Setup& S, bool train) {
     // decision with no such head is not recorded.
     int real = 0;
     for (auto& hr : d.records) { int n = 0; for (uint8_t v : hr.mask) n += v != 0; real += n >= 2; }
-    if (train && s.record && real > 0 && std::uniform_real_distribution<float>(0.f, 1.f)(s.rng) < S.record_p) {
+    const bool rec = train && s.record && real > 0 && std::uniform_real_distribution<float>(0.f, 1.f)(s.rng) < S.record_p;
+    if (rec && s.pk && s.store_row < 0) s.store_skipped++;   // fused rollout, store full: played, not recorded
+    else if (rec) {
         Sample smp;
         smp.policy = s.policy; smp.team = m.game.ents[a].team;
         smp.seg = int(s.segs.size()) - 1; smp.rnd = int(s.segs.back().rounds.size()) - 1;
@@ -372,9 +447,11 @@ static void play_decision(Slot& s, const Setup& S, bool train) {
             int n = 0; for (uint8_t v : hr.mask) n += v != 0;
             if (n >= 2) smp.recs.push_back({hr.head, hr.choice, std::move(hr.mask), hr.logp});
         }
+        if (s.pk) smp.row = s.store_row;             // fused rollout: the kernel already wrote its input there
         s.samples.push_back(std::move(smp));
-        s.recorded = true;
+        s.recorded = s.pk == nullptr;                // else: copied to the store by the GPU thread (drain_records)
     }
+    CPA(s, CP_RECORD, tr0);
     if (gate && d.actions.empty()) {                 // gate said no: the builder network decides, same input
         s.gate = false; s.policy = P_BUILDER;
         return;                                      // still waiting (need stays true)
@@ -438,8 +515,11 @@ static std::vector<c10::cuda::CUDAStream> g_group_streams;   // one per (net, po
 // never copied into a bigger one in the middle of a rollout. If it must still
 // grow and the device is out of memory (or past STORE_GB), the store stays
 // full: further decisions of that rollout are played but not recorded.
+constexpr long SP_STRIDE = (fe::ACTOR_SPATIAL + 15) / 16 * 16;               // bytes per stage / store row
+constexpr long SC_STRIDE = (fe::ACTOR_SCALARS * 2 + 15) / 16 * 16;
 struct SampleStore {
-    torch::Tensor sp, sc;
+    torch::Tensor sp, sc;              // [cap, ACTOR_SPATIAL] uint8 / [cap, ACTOR_SCALARS] int16 views of the padded rows
+    torch::Tensor sp_pad, sc_pad;      // [cap, SP_STRIDE] / [cap, SC_STRIDE / 2]: 16-byte rows (the fused rollout writes them)
     long n = 0, cap = 0, limit = -1;   // limit: max rows (STORE_GB), -1 none
     bool full = false;
     long skipped = 0;
@@ -449,15 +529,16 @@ struct SampleStore {
         if (nc <= cap) return false;
         auto o = torch::TensorOptions().device(dev);
         try {
-            if (!keep) { sp = torch::Tensor(); sc = torch::Tensor(); cap = 0;
+            if (!keep) { sp = torch::Tensor(); sc = torch::Tensor(); sp_pad = torch::Tensor(); sc_pad = torch::Tensor(); cap = 0;
 #ifdef FLORENT_CUDA_GRAPHS
                 if (dev.is_cuda()) c10::cuda::CUDACachingAllocator::emptyCache();
 #endif
             }
-            auto nsp = torch::empty({nc, fe::ACTOR_SPATIAL}, o.dtype(torch::kUInt8));
-            auto nsc = torch::empty({nc, fe::ACTOR_SCALARS}, o.dtype(torch::kInt16));
+            auto psp = torch::empty({nc, SP_STRIDE}, o.dtype(torch::kUInt8));
+            auto psc = torch::empty({nc, SC_STRIDE / 2}, o.dtype(torch::kInt16));
+            auto nsp = psp.narrow(1, 0, fe::ACTOR_SPATIAL), nsc = psc.narrow(1, 0, fe::ACTOR_SCALARS);
             if (keep && n > 0) { nsp.narrow(0, 0, n).copy_(sp.narrow(0, 0, n)); nsc.narrow(0, 0, n).copy_(sc.narrow(0, 0, n)); }
-            sp = nsp; sc = nsc; cap = nc;
+            sp = nsp; sc = nsc; sp_pad = psp; sc_pad = psc; cap = nc;
             return true;
         } catch (const c10::Error&) {
             return false;                  // out of memory: keep what we have
@@ -553,7 +634,11 @@ static torch::Tensor policy_forward(Teacher& net, int p, const torch::Tensor& sp
     return net->logits_split(p, sp.index_select(0, idx), sc.index_select(0, idx));
 }
 
-struct PlayStats { long steps = 0; double t_encode = 0, t_forward = 0, t_act = 0, t_critic = 0; long critic_rows = 0; };
+struct PlayStats {
+    long steps = 0; double t_encode = 0, t_forward = 0, t_act = 0, t_critic = 0; long critic_rows = 0;
+    // async rollout: wall time, worker busy thread-seconds, workers, GPU batches and rows
+    bool async = false; double t_wall = 0, t_busy = 0; int workers = 0; long batches = 0, rows = 0;
+};
 
 // Kept value rows (for the value loss): the row of the device critic store
 // and the return.
@@ -569,7 +654,7 @@ struct CriticStore {
 // waiting (the weights do not change during a rollout); the values are read
 // back once at the end.
 struct CriticPending {
-    torch::Tensor hsp, hsc, v, keep_h;               // pinned inputs (alive until uploaded), device values
+    torch::Tensor hsp, hoff, hsc, v, keep_h;         // pinned inputs (packed board entries, offsets, scalars; alive until uploaded), device values
     std::vector<std::pair<int, CriticRow>> rows;     // (slot, row metadata; inputs already freed)
 };
 struct CriticRun {
@@ -582,10 +667,13 @@ static int CRITIC_FLUSH = 2000;
 
 // Launch the critic on every queued row (asynchronously on CUDA); rows marked
 // to keep are also copied into the critic store.
-static void launch_critic(std::vector<Slot>& slots, Teacher& net, torch::Device dev, CriticStore& cs, CriticRun& run, PlayStats& st) {
+// The rows' slots are not touched (the async rollout's workers own them): a
+// kept row's index in the critic store travels in the row (keep_idx) and is
+// written back by finish_critic.
+static void launch_critic(std::vector<std::pair<int, CriticRow>>& rows, Teacher& net, torch::Device dev, CriticStore& cs, CriticRun& run, PlayStats& st) {
     auto c0 = std::chrono::steady_clock::now();
     std::vector<std::pair<int, CriticRow*>> all;
-    for (int i = 0; i < int(slots.size()); i++) for (auto& cr : slots[i].crit) all.push_back({i, &cr});
+    for (auto& [i, cr] : rows) all.push_back({i, &cr});
     const bool cuda = dev.is_cuda();
 #ifdef FLORENT_CUDA_GRAPHS
     std::optional<c10::cuda::CUDAStreamGuard> sg;
@@ -599,11 +687,13 @@ static void launch_critic(std::vector<Slot>& slots, Teacher& net, torch::Device 
 #endif
     for (size_t lo = 0; lo < all.size(); lo += CRITIC_BATCH) {
         const size_t hi = std::min(all.size(), lo + CRITIC_BATCH);
-        std::vector<const std::vector<uint8_t>*> sps; std::vector<const std::vector<int32_t>*> scs;
-        for (size_t k = lo; k < hi; k++) { sps.push_back(&all[k].second->sp); scs.push_back(&all[k].second->sc); }
+        std::vector<const std::vector<uint32_t>*> pks; std::vector<const std::vector<int32_t>*> scs;
+        for (size_t k = lo; k < hi; k++) { pks.push_back(&all[k].second->pk); scs.push_back(&all[k].second->sc); }
         CriticPending pd;
-        critic_pack(sps, scs, cuda, pd.hsp, pd.hsc);
-        auto tsp = cuda ? pd.hsp.to(dev, true) : pd.hsp, tsc = cuda ? pd.hsc.to(dev, true) : pd.hsc;
+        critic_pack(pks, scs, cuda, pd.hsp, pd.hoff, pd.hsc);
+        auto tpk = cuda ? pd.hsp.to(dev, true) : pd.hsp, toff = cuda ? pd.hoff.to(dev, true) : pd.hoff;
+        auto tsp = critic_unpack(tpk, toff, long(hi - lo), dev);
+        auto tsc = cuda ? pd.hsc.to(dev, true) : pd.hsc;
         {
             c10::InferenceMode im;
             pd.v = net->value_split(tsp, tsc);
@@ -611,9 +701,8 @@ static void launch_critic(std::vector<Slot>& slots, Teacher& net, torch::Device 
         std::vector<long> keep;
         for (size_t k = lo; k < hi; k++) {
             CriticRow& cr = *all[k].second;
-            Slot& s = slots[all[k].first];
-            if (!cr.boot && s.segs[cr.seg].rounds[cr.rnd].keep == -2) {
-                s.segs[cr.seg].rounds[cr.rnd].keep = int(cs.n + long(keep.size()));
+            if (!cr.boot && cr.keep) {
+                cr.keep_idx = cs.n + long(keep.size());
                 keep.push_back(long(k - lo));
             }
         }
@@ -631,14 +720,20 @@ static void launch_critic(std::vector<Slot>& slots, Teacher& net, torch::Device 
         }
         for (size_t k = lo; k < hi; k++) {
             CriticRow& cr = *all[k].second;
-            std::vector<uint8_t>().swap(cr.sp); std::vector<int32_t>().swap(cr.sc);
+            std::vector<uint32_t>().swap(cr.pk); std::vector<int32_t>().swap(cr.sc);
             pd.rows.push_back({all[k].first, std::move(cr)});
         }
         st.critic_rows += long(hi - lo);
         run.pend.push_back(std::move(pd));
     }
-    for (auto& s : slots) s.crit.clear();
+    rows.clear();
     st.t_critic += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
+}
+
+static std::vector<std::pair<int, CriticRow>> take_critic_rows(std::vector<Slot>& slots) {
+    std::vector<std::pair<int, CriticRow>> rows;
+    for (int i = 0; i < int(slots.size()); i++) { for (auto& cr : slots[i].crit) rows.push_back({i, std::move(cr)}); slots[i].crit.clear(); }
+    return rows;
 }
 
 // Wait for every launched critic batch and write its values back.
@@ -656,6 +751,7 @@ static void finish_critic(std::vector<Slot>& slots, std::vector<ValueRow>& kept,
             if (cr.boot) { s.segs[cr.seg].boot = vp[k]; continue; }
             RoundE& re = s.segs[cr.seg].rounds[cr.rnd];
             re.value = vp[k];
+            if (cr.keep_idx >= 0) re.keep = int(cr.keep_idx);
             if (re.keep >= 0) kept.push_back({long(re.keep), 0.f, pd.rows[k].first, cr.seg, cr.rnd});
         }
     }
@@ -672,9 +768,14 @@ static void finish_critic(std::vector<Slot>& slots, std::vector<ValueRow>& kept,
     st.t_critic += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
 }
 
+static PlayStats play_async(std::vector<Slot>& slots, const Setup& S, const std::vector<Teacher*>& nets, torch::Device dev,
+                            int stretch, bool restart, bool train, std::vector<ValueRow>* kept, CriticStore* cstore);
+static bool async_ok(torch::Device dev);
+
 // Run all slots until each is paused or done. nets[k] plays net index k.
 static PlayStats play(std::vector<Slot>& slots, const Setup& S, const std::vector<Teacher*>& nets, torch::Device dev,
                       int stretch, bool restart, bool train, std::vector<ValueRow>* kept, CriticStore* cstore) {
+    if (async_ok(dev)) return play_async(slots, S, nets, dev, stretch, restart, train, kept, cstore);
     using clk = std::chrono::steady_clock;
     auto secs = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double>(b - a).count(); };
     PlayStats st;
@@ -775,7 +876,7 @@ static PlayStats play(std::vector<Slot>& slots, const Setup& S, const std::vecto
         st.t_act += secs(t2, clk::now());
         if (train && kept) {
             size_t q = 0; for (auto& s : slots) q += s.crit.size();
-            if (q >= size_t(CRITIC_FLUSH)) launch_critic(slots, *nets[0], dev, *cstore, crun, st);
+            if (q >= size_t(CRITIC_FLUSH)) { auto rows = take_critic_rows(slots); launch_critic(rows, *nets[0], dev, *cstore, crun, st); }
         }
     }
     if (train && kept) {
@@ -784,14 +885,537 @@ static PlayStats play(std::vector<Slot>& slots, const Setup& S, const std::vecto
             Slot& s = slots[i];
             if (s.done || s.segs.empty() || s.segs.back().terminal || s.segs.back().rounds.empty()) continue;
             s.m.round_critic();
-            CriticRow cr; cr.sp.assign(s.m.critic_channels.begin(), s.m.critic_channels.end()); cr.sc = s.m.critic_scalars;
+            CriticRow cr; pack_critic(s.m.critic_channels, cr.pk); cr.sc = s.m.critic_scalars;
             cr.seg = int(s.segs.size()) - 1; cr.rnd = -1; cr.boot = true;
             s.crit.push_back(std::move(cr));
         }
-        launch_critic(slots, *nets[0], dev, *cstore, crun, st);
+        { auto rows = take_critic_rows(slots); launch_critic(rows, *nets[0], dev, *cstore, crun, st); }
         finish_critic(slots, *kept, *cstore, crun, st);
     }
+    for (auto& sl : slots) { g_store.skipped += sl.store_skipped; sl.store_skipped = 0; }
     if (store) g_store_last = g_store.n + g_store.skipped;
+    return st;
+}
+
+
+// ===========================================================================
+// ASYNC ROLLOUT (CUDA)
+// ===========================================================================
+// The lockstep loop above makes every game wait for the slowest one at each
+// step and leaves the CPU idle during the forwards. Here thread 0 drives the
+// GPU and the other threads are workers, each owning the slots i with
+// i % workers == its index. A worker plays and advances its slots on its own:
+// a slot whose unit needs a forward writes its input to its row of a mapped
+// (zero-copy) pinned stage and is handed to the GPU thread; meanwhile the
+// worker moves on to its other slots. The GPU thread repeatedly takes every
+// slot that is ready, gathers just those rows to the device (one copy kernel
+// reading the mapped rows), runs one forward per (net, policy) group (CUDA
+// graphs) and writes the logits straight into the slots' mapped host rows.
+// Recorded decisions' inputs are copied device to device into the sample
+// store at the GPU thread's next batch (before the row can change). Critic
+// rows queue up and are evaluated in the background as before. Same decisions
+// as the lockstep loop for the same logits; only the interleaving differs.
+enum : int { ST_CPU = 0, ST_READY, ST_GPU, ST_LOGITS, ST_DONE, ST_WORK };   // ST_WORK: claimed by a worker
+
+struct MappedBuf {                      // cudaHostAllocMapped: host pointer, usable on the device (UVA)
+    void* p = nullptr; size_t bytes = 0;
+    ~MappedBuf() {
+#ifdef FLORENT_CUDA_GRAPHS
+        if (p) cudaFreeHost(p);
+#endif
+    }
+    bool ensure(size_t b) {
+#ifdef FLORENT_CUDA_GRAPHS
+        if (b <= bytes) return true;
+        if (p) cudaFreeHost(p);
+        p = nullptr; bytes = 0;
+        if (cudaHostAlloc(&p, b, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) { p = nullptr; cudaGetLastError(); return false; }
+        std::memset(p, 0, b);
+        bytes = b;
+        return true;
+#else
+        (void)b; return false;
+#endif
+    }
+};
+static long round16(long b) { return (b + 15) / 16 * 16; }
+constexpr long PK_STRIDE = long(fe::ACTOR_SPATIAL) * 4;                        // packed row: up to one uint32 entry per byte
+struct AsyncIO {
+    long cap = 0, lw = 0, lw_bytes = 0;
+    MappedBuf h_sp, h_sc, h_lg;                    // [cap] rows: inputs (workers write), logits (GPU writes)
+    MappedBuf h_pk;                                // fused rollout: packed input rows (workers write)
+    uint8_t* scratch = nullptr; long scratch_cap = 0;   // fused rollout: the workers' raw rows (private, not mapped)
+    torch::Tensor d_sp, d_sc, d_lg;                // device copies, same row strides
+    torch::Tensor sp_view, sc_view;                // [cap, ACTOR_SPATIAL] uint8 / [cap, ACTOR_SCALARS] int16 views of d_sp / d_sc
+    torch::Tensor h_idx; long idx_cap = 0;          // pinned int64 scratch for index uploads
+    bool ok = true;
+    void ensure(long G, torch::Device dev) {
+        if (G <= cap) return;
+        cap = G;
+        lw = max_logits(); lw_bytes = round16(lw * 4);
+        ok = h_sp.ensure(size_t(G) * SP_STRIDE) && h_sc.ensure(size_t(G) * SC_STRIDE) && h_lg.ensure(size_t(G) * lw_bytes)
+             && h_pk.ensure(size_t(G) * PK_STRIDE);
+        std::free(scratch); scratch = static_cast<uint8_t*>(std::aligned_alloc(64, size_t(G) * SP_STRIDE)); scratch_cap = G;
+        auto o = torch::TensorOptions().device(dev);
+        d_sp = torch::zeros({G, SP_STRIDE}, o.dtype(torch::kUInt8));
+        d_sc = torch::zeros({G, SC_STRIDE / 2}, o.dtype(torch::kInt16));
+        d_lg = torch::zeros({G, lw_bytes / 4}, o.dtype(torch::kFloat32));
+        sp_view = d_sp.narrow(1, 0, fe::ACTOR_SPATIAL);
+        sc_view = d_sc.narrow(1, 0, fe::ACTOR_SCALARS);
+        const long need = (2 * NUM_POLICIES + 6) * G;
+        if (need > idx_cap) { idx_cap = need; h_idx = torch::zeros({need}, host_opts(torch::kLong, true)); }
+    }
+    uint8_t* sp_row(int i) { return static_cast<uint8_t*>(h_sp.p) + long(i) * SP_STRIDE; }
+    uint8_t* scratch_row(int i) { return scratch + long(i) * SP_STRIDE; }
+    uint32_t* pk_row(int i) { return reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(h_pk.p) + long(i) * PK_STRIDE); }
+    int16_t* sc_row(int i) { return reinterpret_cast<int16_t*>(static_cast<uint8_t*>(h_sc.p) + long(i) * SC_STRIDE); }
+    const float* lg_row(int i) { return reinterpret_cast<const float*>(static_cast<uint8_t*>(h_lg.p) + long(i) * lw_bytes); }
+    torch::Tensor upload_idx(const std::vector<long>& v, long off, torch::Device dev) {
+        long* p = h_idx.data_ptr<long>() + off;
+        std::memcpy(p, v.data(), sizeof(long) * v.size());
+        return h_idx.narrow(0, off, long(v.size())).to(dev, /*non_blocking=*/true);
+    }
+};
+static AsyncIO g_aio;
+
+static int g_rollout_threads = 0;       // set in main before any torch op
+static bool async_ok(torch::Device dev) {
+#ifdef FLORENT_CUDA_GRAPHS
+    static const bool on = env_int("ASYNC_ROLLOUT", 1) != 0 && fused_trunk_built();
+    return on && dev.is_cuda() && omp_get_max_threads() >= 2;
+#else
+    (void)dev; return false;
+#endif
+}
+
+static inline long long now_ns() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+static inline void cpu_relax() {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#endif
+}
+
+static PlayStats play_async(std::vector<Slot>& slots, const Setup& S, const std::vector<Teacher*>& nets, torch::Device dev,
+                            int stretch, bool restart, bool train, std::vector<ValueRow>* kept, CriticStore* cstore) {
+    using clk = std::chrono::steady_clock;
+    auto secs = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double>(b - a).count(); };
+    const auto t_start = clk::now();
+    PlayStats st; st.async = true;
+    const int G = int(slots.size());
+    g_aio.ensure(G, dev);
+    TORCH_CHECK(g_aio.ok, "async rollout: mapped pinned memory unavailable (set ASYNC_ROLLOUT=0)");
+    // Fused rollout forward (trunk_kernels.cu rollout_kernel): ONE launch a
+    // batch for every (net, policy); the workers send packed rows, the kernel
+    // writes the logits straight into the slots' mapped rows. ROLLOUT_FUSED=0:
+    // the per-group path below (gather, CUDA graph per group, scatter).
+    static const bool fused_env = env_int("ROLLOUT_FUSED", 1) != 0;
+    bool fused = fused_env;
+    std::vector<int> job_checked;
+    if (fused) {
+        std::vector<RolloutJobPtrs> jobs;
+        for (auto* n : nets) for (int p = 0; p < NUM_POLICIES; p++) jobs.push_back((*n)->rollout_job(p));
+        std::vector<int> fidx, fclamp; std::vector<float> fmul;
+        (*nets[0])->rollout_feature_map(fidx, fmul, fclamp);
+        fused = rollout_setup(jobs, ACTOR_HIDDEN, fidx, fmul, fclamp, SCALAR_CLIP, fe::ACTOR_SCALARS);
+        if (!fused) std::cout << "  rollout     fused forward unavailable: per-group path" << std::endl;
+        job_checked.assign(jobs.size(), 0);
+    }
+    for (int i = 0; i < G; i++) {
+        Slot& s = slots[i];
+        s.paused = false; s.played = 0;
+        if (fused && s.in_sp != g_aio.scratch_row(i) && s.need) std::memcpy(g_aio.scratch_row(i), s.in_sp, fe::ACTOR_SPATIAL);
+        if (!fused && s.in_sp == g_aio.scratch_row(i) && s.need) std::memcpy(g_aio.sp_row(i), s.in_sp, fe::ACTOR_SPATIAL);
+        s.in_sp = fused ? g_aio.scratch_row(i) : g_aio.sp_row(i);
+        s.pk = fused ? g_aio.pk_row(i) : nullptr;
+        if (fused && s.need) s.pk_n = pack_actor_row(s.in_sp, fe::ACTOR_SPATIAL, s.pk);   // a unit left waiting by the last stretch
+        s.in_sc = g_aio.sc_row(i); s.lg = g_aio.lg_row(i);
+    }
+    const bool store = train && kept;
+    if (store) {
+        const long expect = g_store_last > 0 ? g_store_last + g_store_last / 10
+                                             : long(double(G) * std::max(1, stretch) * 16 * S.record_p);
+        g_store.prepare(expect, dev);
+    }
+    std::unique_ptr<std::atomic<int>[]> state(new std::atomic<int>[G]);
+    std::unique_ptr<std::atomic<long>[]> pend_rec(new std::atomic<long>[G]);   // recorded sample index awaiting its store copy, -1 none
+    static const bool prof = std::getenv("PROF_GPU") != nullptr;
+    for (auto& sl : slots) sl.t_mark = now_ns();
+    std::unique_ptr<std::atomic<int>[]> progress(new std::atomic<int>[G]);    // rounds each slot has played this stretch (scheduling)
+    for (int i = 0; i < G; i++) progress[i].store(0);
+    for (int i = 0; i < G; i++) {
+        state[i].store(slots[i].need ? ST_READY : (slots[i].done ? ST_DONE : ST_CPU));
+        pend_rec[i].store(-1);
+    }
+    // critic rows from the workers (once per game-round): a mutex queue
+    std::mutex crit_mu;
+    std::vector<std::pair<int, CriticRow>> crit_q;
+    size_t crit_n = 0;                                   // rows in crit_q (read by the GPU thread without the lock: a hint)
+    std::atomic<size_t> crit_hint{0};
+    CriticRun crun;
+    // store-row fixups, applied when every worker is done: (slot, sample, row); row -1: not stored (store full)
+    struct Fix { int slot; long sample; long row; };
+    std::vector<Fix> fixes;
+    // the thread count seen at startup: libtorch lowers OpenMP's default (to the
+    // physical cores) on its first CPU op, which would halve the workers
+    const int T = g_rollout_threads > 0 ? g_rollout_threads : omp_get_max_threads(), NWK = T - 1;
+    std::vector<double> busy(T, 0.0);
+    std::atomic<int> workers_left{NWK};
+    std::exception_ptr err;
+    std::mutex err_mu;
+    (void)crit_n;
+
+    // Critic rows are uploaded and evaluated by their own thread (own CUDA stream,
+    // see launch_critic), off the GPU thread that serves the actor batches.
+    std::atomic<bool> crit_stop{false};
+    std::thread crit_thr;
+    const bool crit_async = train && kept && env_int("CRITIC_THREAD", 1) != 0;
+    if (crit_async) {
+        critic_forward_ctas(env_int("CRITIC_ROLLOUT_CTAS", 48));
+        crit_thr = std::thread([&] {
+            try {
+                c10::InferenceMode im;
+                for (;;) {
+                    const bool stop = crit_stop.load(std::memory_order_acquire);
+                    if (!stop && crit_hint.load(std::memory_order_relaxed) < size_t(CRITIC_FLUSH)) { std::this_thread::sleep_for(std::chrono::microseconds(200)); continue; }
+                    std::vector<std::pair<int, CriticRow>> rows;
+                    { std::lock_guard<std::mutex> lk(crit_mu); rows.swap(crit_q); crit_hint.store(0, std::memory_order_relaxed); }
+                    if (!rows.empty()) launch_critic(rows, *nets[0], dev, *cstore, crun, st);
+                    if (stop) break;
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!err) err = std::current_exception();
+            }
+        });
+    }
+    #pragma omp parallel num_threads(T)
+    {
+        const int tid = omp_get_thread_num();
+        if (tid == 0) {
+            // ---------------- GPU thread
+            try {
+                c10::InferenceMode im;
+                const long LWB = g_aio.lw_bytes;
+                std::vector<long> sel, from, to;
+                std::vector<int> f_sel, f_job, f_cnt, f_dst;
+                auto drain_records = [&] {
+                    from.clear(); to.clear();
+                    std::vector<std::pair<int, long>> got;
+                    for (int i = 0; i < G; i++) {
+                        const long r = pend_rec[i].exchange(-1, std::memory_order_acq_rel);
+                        if (r >= 0) got.push_back({i, r});
+                    }
+                    if (got.empty()) return;
+                    const long n = long(got.size());
+                    if (!g_store.reserve(g_store.n + n, dev)) {
+                        for (auto& [i, r] : got) fixes.push_back({i, r, -1});
+                        g_store.skipped += n;
+                        return;
+                    }
+                    for (long j = 0; j < n; j++) { from.push_back(got[j].first); to.push_back(g_store.n + j); fixes.push_back({got[j].first, got[j].second, g_store.n + j}); }
+                    auto df = g_aio.upload_idx(from, 2 * NUM_POLICIES * G, dev), dt = g_aio.upload_idx(to, (2 * NUM_POLICIES + 1) * G, dev);
+                    g_store.sp.index_copy_(0, dt, g_aio.sp_view.index_select(0, df));
+                    g_store.sc.index_copy_(0, dt, g_aio.sc_view.index_select(0, df));
+                    g_store.n += n;
+                };
+                auto flush_critic = [&](bool force) {
+                    if (!(train && kept) || crit_async) return;     // the critic thread does it
+                    if (!force && crit_hint.load(std::memory_order_relaxed) < size_t(CRITIC_FLUSH)) return;
+                    std::vector<std::pair<int, CriticRow>> rows;
+                    { std::lock_guard<std::mutex> lk(crit_mu); rows.swap(crit_q); crit_hint.store(0, std::memory_order_relaxed); }
+                    if (!rows.empty()) launch_critic(rows, *nets[0], dev, *cstore, crun, st);
+                };
+                double tl = 0, ts = 0, tidle = 0; long nb = 0; auto tprev = clk::now(); std::vector<int> act_hist(11, 0);
+                // ---- fused: up to ROLLOUT_INFLIGHT batches in flight, each one launch on its own stream.
+                // Rows that become ready while batches run go out at once in the next batch
+                // (a batch of ~20 rows uses ~20 of the SMs), instead of waiting for the GPU.
+                // Recorded rows are copied to the sample store on the main stream, before
+                // the next launch (whose stream waits for that copy) can rewrite them.
+                if (fused) {
+                    struct Flight { c10::cuda::CUDAStream s = c10::cuda::getStreamFromPool(true); cudaEvent_t ev = nullptr; std::vector<long> rows; bool busy = false; };
+                    static std::vector<std::unique_ptr<Flight>> fl;
+                    const int K = std::max(1, env_int("ROLLOUT_INFLIGHT", 4));
+                    while (int(fl.size()) < K) { fl.emplace_back(new Flight()); cudaEventCreateWithFlags(&fl.back()->ev, cudaEventDisableTiming); }
+                    int inflight = 0;
+                    auto t_busy0 = clk::now();
+                    for (;;) {
+                        // finished batches: their logits are in the slots' mapped rows
+                        for (int b = 0; b < K; b++) {
+                            Flight& F = *fl[b];
+                            if (!F.busy || cudaEventQuery(F.ev) != cudaSuccess) continue;
+                            { const long long t = now_ns(); for (long i : F.rows) { if (prof) slots[i].w_gpu += (t - slots[i].t_mark) * 1e-9; slots[i].t_mark = t; } }
+                            for (long i : F.rows) state[i].store(ST_LOGITS, std::memory_order_release);
+                            F.busy = false;
+                            if (--inflight == 0) st.t_forward += secs(t_busy0, clk::now());
+                        }
+                        int free_b = -1;
+                        for (int b = 0; b < K && free_b < 0; b++) if (!fl[b]->busy) free_b = b;
+                        sel.clear();
+                        int done = 0;
+                        for (int i = 0; i < G; i++) {
+                            const int v = state[i].load(std::memory_order_acquire);
+                            if (v == ST_READY && free_b >= 0) {
+                                state[i].store(ST_GPU, std::memory_order_relaxed); sel.push_back(i);
+                                if (prof) { const long long t = now_ns(); slots[i].w_pick += (t - slots[i].t_mark) * 1e-9; slots[i].t_mark = t; }
+                            }
+                            else if (v == ST_DONE) done++;
+                        }
+                        if (sel.empty()) {
+                            if (inflight == 0 && done == G && workers_left.load(std::memory_order_acquire) == 0) break;
+                            flush_critic(false);
+                            cpu_relax();
+                            continue;
+                        }
+                        const long n = long(sel.size());
+                        f_sel.resize(n); f_job.resize(n); f_cnt.resize(n); f_dst.resize(n);
+                        uint32_t groups = 0;
+                        for (long k = 0; k < n; k++) {
+                            const Slot& s = slots[sel[k]];
+                            f_sel[k] = int(sel[k]); f_job[k] = s.net * NUM_POLICIES + s.policy; f_cnt[k] = s.pk_n;
+                            groups |= 1u << f_job[k];
+                        }
+                        // each row's input goes straight to a fresh sample-store row (training), else to the slot's device row
+                        bool to_store = store;
+                        if (store) {
+                            if (g_store.n + n > g_store.cap && !g_store.full) {
+                                for (auto& f2 : fl) if (f2->busy) cudaEventSynchronize(f2->ev);   // nothing may write the old store while it is copied
+                                g_store.reserve(g_store.n + n, dev);
+                                c10::cuda::getCurrentCUDAStream().synchronize();
+                            }
+                            to_store = g_store.n + n <= g_store.cap;
+                        }
+                        for (long k = 0; k < n; k++) {
+                            f_dst[k] = to_store ? int(g_store.n + k) : (store ? -1 : int(sel[k]));
+                            slots[sel[k]].store_row = store ? f_dst[k] : -1;
+                        }
+                        if (to_store) g_store.n += n;
+                        uint8_t* dsp = store ? (to_store ? static_cast<uint8_t*>(g_store.sp_pad.data_ptr()) : nullptr) : static_cast<uint8_t*>(g_aio.d_sp.data_ptr());
+                        uint8_t* dsc = store ? (to_store ? static_cast<uint8_t*>(g_store.sc_pad.data_ptr()) : nullptr) : static_cast<uint8_t*>(g_aio.d_sc.data_ptr());
+                        Flight& F = *fl[free_b];
+                        const auto f0 = clk::now();
+                        {
+                            c10::cuda::CUDAStreamGuard g(F.s);
+                            rollout_launch(f_sel.data(), f_job.data(), f_cnt.data(), f_dst.data(), n, g_aio.h_pk.p, PK_STRIDE, g_aio.h_sc.p, SC_STRIDE,
+                                           dsp, SP_STRIDE, dsc, SC_STRIDE, static_cast<float*>(g_aio.h_lg.p), LWB / 4);
+                        }
+                        cudaEventRecord(F.ev, F.s.stream());
+                        tl += secs(f0, clk::now()); nb++; act_hist[std::min(10, (G - done) * 10 / G)]++;
+                        if (inflight++ == 0) t_busy0 = f0;
+                        F.rows.assign(sel.begin(), sel.end()); F.busy = true;
+                        st.batches++; st.rows += n; st.steps += __builtin_popcount(groups);
+                        // once per rollout and job: the fused logits against the reference forward on the same rows
+                        for (size_t jb = 0; jb < job_checked.size(); jb++) {
+                            if (job_checked[jb] || !(groups >> jb & 1u)) continue;
+                            job_checked[jb] = 1;
+                            cudaEventSynchronize(F.ev);
+                            std::vector<long> rows, at;
+                            for (long k = 0; k < n; k++) if (f_job[k] == int(jb) && f_dst[k] >= 0) { rows.push_back(sel[k]); at.push_back(f_dst[k]); }
+                            if (rows.empty()) { job_checked[jb] = 0; continue; }
+                            const int k_net = int(jb) / NUM_POLICIES, p = int(jb) % NUM_POLICIES, L = policy_logit_count(p);
+                            auto d_idx = g_aio.upload_idx(at, 0, dev);
+                            const torch::Tensor& isp = store ? g_store.sp : g_aio.sp_view;
+                            const torch::Tensor& isc = store ? g_store.sc : g_aio.sc_view;
+                            auto ref = (*nets[k_net])->logits_split(p, isp.index_select(0, d_idx), isc.index_select(0, d_idx)).cpu();
+                            double mx = 0, mag = 0;
+                            for (size_t r = 0; r < rows.size(); r++)
+                                for (int o = 0; o < L; o++) {
+                                    const double a = slots[rows[r]].lg[o], b = ref[long(r)][o].item<float>();
+                                    mx = std::max(mx, std::fabs(a - b)); mag = std::max(mag, std::fabs(b));
+                                }
+                            static int printed = 0;
+                            if (printed < 2 * NUM_POLICIES) { printed++;
+                                std::cout << "  fused fwd   check: net " << k_net << " policy " << p << " rows " << rows.size() << ", max diff " << mx << std::endl; }
+                            TORCH_CHECK(mx <= 1e-3 * std::max(1.0, mag), "fused rollout forward: logits differ from the reference by ", mx,
+                                        " (net ", k_net, " policy ", p, "); run with ROLLOUT_FUSED=0");
+                        }
+                        flush_critic(false);
+                    }
+                    if (getenv("PROF_GPU")) { std::cout << "gpu launch " << tl << " batches " << nb << " act_hist"; for (int h : act_hist) std::cout << " " << h; std::cout << std::endl; }
+                }
+                for (; !fused;) {
+                    sel.clear();
+                    int done = 0;
+                    for (int i = 0; i < G; i++) {
+                        const int v = state[i].load(std::memory_order_acquire);
+                        if (v == ST_READY) { state[i].store(ST_GPU, std::memory_order_relaxed); sel.push_back(i); }
+                        else if (v == ST_DONE) done++;
+                    }
+                    if (store) drain_records();          // before any of these rows is gathered again
+                    if (sel.empty()) {
+                        if (done == G && workers_left.load(std::memory_order_acquire) == 0) { if (getenv("PROF_GPU")) { std::cout << "gpu launch " << tl << " sync " << ts << " batches " << nb << " act_hist(time-weighted by batch)"; for (int h : act_hist) std::cout << " " << h; std::cout << std::endl; } break; }
+                        flush_critic(false);
+                        cpu_relax();
+                        continue;
+                    }
+                    const auto f0 = clk::now();
+                    const long n = long(sel.size());
+                    auto d_sel = g_aio.upload_idx(sel, 0, dev);
+                    // the ready rows: mapped host stage -> device rows (only these rows cross PCIe)
+                    copy_rows(g_aio.h_sp.p, SP_STRIDE, d_sel, g_aio.d_sp.data_ptr(), SP_STRIDE, d_sel, SP_STRIDE);
+                    copy_rows(g_aio.h_sc.p, SC_STRIDE, d_sel, g_aio.d_sc.data_ptr(), SC_STRIDE, d_sel, SC_STRIDE);
+                    long region = 1;
+                    std::optional<at::cuda::CUDAEvent> up; up.emplace(); up->record(c10::cuda::getCurrentCUDAStream());
+                    std::vector<at::cuda::CUDAEvent> evs; evs.reserve(nets.size() * NUM_POLICIES);
+                    for (int k = 0; k < int(nets.size()); k++)
+                        for (int p = 0; p < NUM_POLICIES; p++) {
+                            std::vector<long> idx;
+                            for (long i : sel) if (slots[i].net == k && slots[i].policy == p) idx.push_back(i);
+                            if (idx.empty()) continue;
+                            std::optional<c10::cuda::CUDAStreamGuard> sg;
+                            if (g_group_streams.size() < size_t(region)) g_group_streams.push_back(c10::cuda::getStreamFromPool(true));
+                            sg.emplace(g_group_streams[region - 1]);
+                            up->block(g_group_streams[region - 1]);
+                            auto d_idx = g_aio.upload_idx(idx, region * G, dev);
+                            region++;
+                            auto l = policy_forward(*nets[k], p, g_aio.sp_view, g_aio.sc_view, d_idx, long(idx.size()), dev);
+                            g_aio.d_lg.narrow(1, 0, l.size(1)).index_copy_(0, d_idx, l);
+                            evs.emplace_back(); evs.back().record(c10::cuda::getCurrentCUDAStream());
+                            st.steps++;
+                        }
+                    for (auto& e : evs) e.block(c10::cuda::getCurrentCUDAStream());
+                    // logits -> the slots' mapped host rows, then wait
+                    copy_rows(g_aio.d_lg.data_ptr(), LWB, d_sel, g_aio.h_lg.p, LWB, d_sel, LWB);
+                    auto tq = clk::now(); tl += secs(f0, tq);
+                    c10::cuda::getCurrentCUDAStream().synchronize();
+                    ts += secs(tq, clk::now()); nb++; act_hist[std::min(10, (G - done) * 10 / G)]++;
+                    for (long i : sel) state[i].store(ST_LOGITS, std::memory_order_release);
+                    st.t_forward += secs(f0, clk::now());
+                    st.batches++; st.rows += n;
+                    flush_critic(false);
+                }
+                if (store) drain_records();
+                flush_critic(true);
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!err) err = std::current_exception();
+                for (int i = 0; i < G; i++) state[i].store(ST_DONE);   // let the workers finish
+            }
+        } else {
+            // ---------------- worker tid - 1
+            // Any worker plays any slot (claimed with a CAS), the slot whose game is
+            // furthest behind first: the rollout lasts as long as its longest game,
+            // so that game's next turn must not wait behind others. Ties: the
+            // worker's own slots (i % workers == w), whose game state is in its cache.
+            const int w = tid - 1;
+            double my_busy = 0;
+            // ROLLOUT_STEAL_US: another worker's slot is taken only once its logits have
+            // waited that long (its owner is busy); -1: never
+            static const long long steal_ns = 1000LL * env_int("ROLLOUT_STEAL_US", 150);
+            try {
+                for (;;) {
+                    bool active = false;
+                    int pick = -1, pick_v = 0; long best = LONG_MAX;
+                    for (int i = 0; i < G; i++) {
+                        const int v = state[i].load(std::memory_order_acquire);
+                        if (v == ST_DONE) continue;
+                        active = true;
+                        if (v != ST_CPU && v != ST_LOGITS) continue;
+                        const bool own = i % NWK == w;
+                        if (!own && (steal_ns < 0 || v != ST_LOGITS || now_ns() - slots[i].t_mark < steal_ns)) continue;
+                        const long key = 2L * progress[i].load(std::memory_order_relaxed) + (own ? 0 : 1);
+                        if (key < best) { best = key; pick = i; pick_v = v; }
+                    }
+                    if (!active) break;
+                    if (pick < 0) { cpu_relax(); continue; }
+                    int expect = pick_v;
+                    if (!state[pick].compare_exchange_strong(expect, ST_WORK, std::memory_order_acq_rel)) continue;
+                    const int i = pick, v = pick_v;
+                    const auto b0 = clk::now();
+                    Slot& s = slots[i];
+                    if (prof && v == ST_LOGITS) s.w_worker += (now_ns() - s.t_mark) * 1e-9;
+                    if (v == ST_LOGITS) {
+                        play_decision(s, S, train);
+                        if (s.recorded) { s.recorded = false; pend_rec[i].store(long(s.samples.size()) - 1, std::memory_order_release); }
+                        if (s.need) {                  // gate said no: the builder network, same input
+                            { const double dt = secs(b0, clk::now()); my_busy += dt; s.cpu_s += dt; }
+                            if (prof) s.t_mark = now_ns();
+                            state[i].store(ST_READY, std::memory_order_release);
+                            continue;
+                        }
+                    }
+                    if (!s.done && !s.paused) advance(s, S, stretch, restart, train);
+                    if (!s.crit.empty()) {
+                        std::lock_guard<std::mutex> lk(crit_mu);
+                        for (auto& cr : s.crit) crit_q.push_back({i, std::move(cr)});
+                        crit_hint.store(crit_q.size(), std::memory_order_relaxed);
+                        s.crit.clear();
+                    }
+                    progress[i].store(s.played, std::memory_order_relaxed);
+                    { const double dt = secs(b0, clk::now()); my_busy += dt; s.cpu_s += dt; }
+                    if (prof) s.t_mark = now_ns();
+                    state[i].store(s.need ? ST_READY : ST_DONE, std::memory_order_release);
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!err) err = std::current_exception();
+                for (int i = 0; i < G; i++) state[i].store(ST_DONE, std::memory_order_release);
+            }
+            busy[tid] = my_busy;
+            workers_left.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+    if (crit_async) { crit_stop.store(true, std::memory_order_release); crit_thr.join(); critic_forward_ctas(0); }
+    if (err) std::rethrow_exception(err);
+    // recorded samples -> their store rows (or dropped: store full)
+    {
+        std::vector<std::vector<char>> drop(G);
+        for (auto& f : fixes) {
+            if (f.row >= 0) slots[f.slot].samples[f.sample].row = f.row;
+            else { if (drop[f.slot].empty()) drop[f.slot].assign(slots[f.slot].samples.size(), 0); drop[f.slot][f.sample] = 1; }
+        }
+        for (int i = 0; i < G; i++) {
+            if (drop[i].empty()) continue;
+            std::vector<Sample> keep_s;
+            for (size_t k = 0; k < slots[i].samples.size(); k++) if (!drop[i][k]) keep_s.push_back(std::move(slots[i].samples[k]));
+            slots[i].samples.swap(keep_s);
+        }
+    }
+    if (train && kept) {
+        {
+            c10::InferenceMode im;
+            // bootstrap rows for the segments cut by the stretch
+            std::vector<std::pair<int, CriticRow>> rows;
+            for (int i = 0; i < G; i++) {
+                Slot& s = slots[i];
+                if (s.done || s.segs.empty() || s.segs.back().terminal || s.segs.back().rounds.empty()) continue;
+                s.m.round_critic();
+                CriticRow cr; pack_critic(s.m.critic_channels, cr.pk); cr.sc = s.m.critic_scalars;
+                cr.seg = int(s.segs.size()) - 1; cr.rnd = -1; cr.boot = true;
+                rows.push_back({i, std::move(cr)});
+            }
+            launch_critic(rows, *nets[0], dev, *cstore, crun, st);
+        }
+        finish_critic(slots, *kept, *cstore, crun, st);
+    }
+    for (auto& sl : slots) { g_store.skipped += sl.store_skipped; sl.store_skipped = 0; }
+    if (store) g_store_last = g_store.n + g_store.skipped;
+#ifdef CPU_PROF
+    {
+        unsigned long long tot[CP_N] = {}, all = 0;
+        for (auto& sl : slots) for (int k = 0; k < CP_N; k++) { tot[k] += sl.cp[k]; sl.cp[k] = 0; }
+        for (int k = 0; k < CP_N; k++) all += tot[k];
+        std::cout << "  cpu prof   (Gcycles, all slots)";
+        for (int k = 0; k < CP_N; k++) std::cout << "  " << CP_NAMES[k] << " " << std::setprecision(2) << std::fixed << tot[k] / 1e9;
+        std::cout << "  | total " << all / 1e9 << std::endl;
+    }
+#endif
+    for (int t = 1; t < T; t++) st.t_busy += busy[t];
+    st.workers = NWK;
+    if (getenv("PROF_GPU")) {
+        int li = 0; for (int i = 0; i < G; i++) if (slots[i].decisions > slots[li].decisions) li = i;
+        const Slot& L = slots[li];
+        std::cout << "  longest     slot " << li << ": " << L.decisions << " decisions, wall " << std::setprecision(3) << secs(t_start, clk::now())
+                  << " s = cpu " << L.cpu_s << " + wait for pick " << L.w_pick << " + gpu " << L.w_gpu << " + wait for a worker " << L.w_worker
+                  << "   (per decision: cpu " << std::setprecision(1) << 1e6 * L.cpu_s / std::max(1L, L.decisions) << " us, gpu "
+                  << 1e6 * L.w_gpu / std::max(1L, L.decisions) << " us)" << std::endl;
+        for (auto& sl : slots) { sl.cpu_s = 0; sl.w_pick = sl.w_gpu = sl.w_worker = 0; }
+        std::vector<long> d; for (auto& sl : slots) d.push_back(sl.decisions);
+        std::sort(d.begin(), d.end());
+        std::cout << "  chains      decisions per game: min " << d.front() << " median " << d[d.size() / 2] << " p90 " << d[d.size() * 9 / 10]
+                  << " max " << d.back() << "   wall per decision of the longest game " << std::setprecision(1) << std::fixed
+                  << 1e6 * secs(t_start, clk::now()) / std::max(1L, d.back()) << " us" << std::endl;
+    }
+    st.t_wall = secs(t_start, clk::now());
     return st;
 }
 
@@ -824,6 +1448,7 @@ int main(int argc, char** argv) {
     const int start_iter = env_int("START_ITER", 0);
     if (std::getenv("THREADS")) { omp_set_num_threads(env_int("THREADS", 1)); torch::set_num_threads(env_int("THREADS", 1)); }
     const int T = omp_get_max_threads();
+    g_rollout_threads = T;
 
     torch::Device dev(torch::kCPU);
     {
@@ -855,8 +1480,8 @@ int main(int argc, char** argv) {
 
     std::vector<torch::Tensor> pol_params, val_params;
     for (auto& kv : net->named_parameters()) (kv.key().rfind("critic", 0) == 0 ? val_params : pol_params).push_back(kv.value());
-    torch::optim::Adam opt_pol(pol_params, torch::optim::AdamOptions(K.lr));
-    torch::optim::Adam opt_val(val_params, torch::optim::AdamOptions(K.lr));
+    FusedAdam opt_pol(pol_params, K.lr);
+    FusedAdam opt_val(val_params, K.lr);
 
     // logs
     const bool resumed = start_iter > 0;
@@ -896,8 +1521,7 @@ int main(int argc, char** argv) {
         const double progress = double(it) / std::max(1, iterations);
         K.lr = INITIAL_LR + (FINAL_LR - INITIAL_LR) * progress;
         read_entropy_file(KNOB_PATH, K);
-        for (auto* o : {&opt_pol, &opt_val})
-            for (auto& pg : o->param_groups()) static_cast<torch::optim::AdamOptions&>(pg.options()).lr(K.lr);
+        for (auto* o : {&opt_pol, &opt_val}) o->set_lr(K.lr);
         for (auto& s : slots) if (s.started) s.m.game.max_turns = K.game_rounds;   // running games too
         const int EPOCHS = K.epochs;
 
@@ -971,6 +1595,22 @@ int main(int argc, char** argv) {
             decisions += s.decisions; oob += s.oob;
             for (int k = 0; k < NUM_KINDS; k++) { tried[k] += s.tried[k]; refused[k] += s.refused[k]; }
         }
+        if (const char* dp = std::getenv("DUMP_INPUTS"); dp && it == start_iter + 1) {
+            // benchmark rows (rl/tests/infer_bench.cpp): [int32 n][n x (int32 policy, uint8 sp[], int16 sc[])]
+            std::vector<long> rows; std::vector<int32_t> pol;
+            for (auto& x : samples) if (x.row >= 0 && rows.size() < 20000) { rows.push_back(x.row); pol.push_back(x.policy); }
+            auto idx = torch::tensor(rows, torch::kLong).to(g_store.sp.device());
+            auto hsp = g_store.sp.index_select(0, idx).to(torch::kCPU).contiguous(), hsc = g_store.sc.index_select(0, idx).to(torch::kCPU).contiguous();
+            std::ofstream f(dp, std::ios::binary);
+            const int32_t n = int32_t(rows.size());
+            f.write((const char*)&n, 4);
+            for (int32_t k = 0; k < n; k++) {
+                f.write((const char*)&pol[k], 4);
+                f.write((const char*)(hsp.data_ptr<uint8_t>() + long(k) * fe::ACTOR_SPATIAL), fe::ACTOR_SPATIAL);
+                f.write((const char*)(hsc.data_ptr<int16_t>() + long(k) * fe::ACTOR_SCALARS), 2 * fe::ACTOR_SCALARS);
+            }
+            std::cout << "  dumped " << n << " input rows to " << dp << std::endl;
+        }
         double adv_mean = 0, adv_std = 0, adv_min = 0, adv_max = 0; long adv_clipped = 0;
         if (!samples.empty()) {
             adv_min = adv_max = samples[0].adv;
@@ -1027,7 +1667,7 @@ int main(int argc, char** argv) {
         double head_ent[NUM_HEAD_IDS] = {}; long head_n[NUM_HEAD_IDS] = {};
         double gn_sum[2] = {0, 0}, gn_max[2] = {0, 0}; long gn_clip[2] = {0, 0}; int gn_steps[2] = {0, 0};
         auto clip_norm = [&](std::vector<torch::Tensor>& ps, double lim, int g) {
-            const double n = torch::nn::utils::clip_grad_norm_(ps, lim);
+            const double n = clip_grad_norm_fused(ps, lim);
             gn_sum[g] += n; gn_max[g] = std::max(gn_max[g], n); gn_steps[g]++; if (n > lim) gn_clip[g]++;
         };
         std::vector<int> order(samples.size());
@@ -1263,10 +1903,10 @@ int main(int argc, char** argv) {
         // clipped surrogate and epochs, entropy weight from the entropy file
         // (sentinel_mode), its own Adam on the gate network only
         if (!gate_batch.empty()) {
-            static std::unique_ptr<torch::optim::Adam> gopt;
+            static std::unique_ptr<FusedAdam> gopt;
             auto gate_params = net->actors[P_SENTINEL]->parameters();
-            if (!gopt) gopt = std::make_unique<torch::optim::Adam>(gate_params, torch::optim::AdamOptions(K.lr));
-            for (auto& g : gopt->param_groups()) static_cast<torch::optim::AdamOptions&>(g.options()).lr(K.lr);
+            if (!gopt) gopt = std::make_unique<FusedAdam>(gate_params, K.lr);
+            gopt->set_lr(K.lr);
             const long n = long(gate_batch.size());
             std::vector<long> ch(n); std::vector<float> olp(n), adv(n);
             for (long i = 0; i < n; i++) {
@@ -1296,7 +1936,7 @@ int main(int argc, char** argv) {
                     auto loss = -surr - coef * H;
                     gopt->zero_grad();
                     loss.backward();
-                    torch::nn::utils::clip_grad_norm_(gate_params, CLIP_POL);
+                    clip_grad_norm_fused(gate_params, CLIP_POL);
                     gopt->step();
                     gsurr += surr.item<double>(); gent += H.item<double>();
                     gkl += ((ratio - 1) - log_ratio).mean().item<double>(); gsteps++;
@@ -1348,9 +1988,16 @@ int main(int argc, char** argv) {
           << (g_store.skipped ? "   STORE FULL: " + std::to_string(g_store.skipped) + " not recorded (lower RECORD_P or set STORE_GB)" : std::string())
           << "   " << kept.size() << " value rows   ~"
           << std::fixed << std::setprecision(2) << mem_gb << " GB\n" << std::defaultfloat;
-        o << "  " << lfmt::label("profile") << std::fixed << std::setprecision(2) << ps.steps << " forwards   encode+engine "
-          << ps.t_encode << " s   forward " << ps.t_forward << " s   decide+act " << ps.t_act << " s   critic " << ps.t_critic
-          << " s (" << ps.critic_rows << " rows)\n" << std::defaultfloat;
+        if (ps.async)
+            o << "  " << lfmt::label("profile") << std::fixed << std::setprecision(2) << "async: wall " << ps.t_wall << " s   workers "
+              << ps.workers << " busy " << ps.t_busy << " thread-s (" << std::setprecision(0) << 100.0 * ps.t_busy / std::max(1e-9, ps.t_wall * ps.workers)
+              << "%)   gpu " << std::setprecision(2) << ps.batches << " batches, mean " << std::setprecision(1) << double(ps.rows) / std::max(1L, ps.batches)
+              << " rows, " << ps.steps << " forwards, " << std::setprecision(2) << ps.t_forward << " s   critic " << ps.t_critic
+              << " s (" << ps.critic_rows << " rows)\n" << std::defaultfloat;
+        else
+            o << "  " << lfmt::label("profile") << std::fixed << std::setprecision(2) << ps.steps << " forwards   encode+engine "
+              << ps.t_encode << " s   forward " << ps.t_forward << " s   decide+act " << ps.t_act << " s   critic " << ps.t_critic
+              << " s (" << ps.critic_rows << " rows)\n" << std::defaultfloat;
         o << "  " << lfmt::label("ppo") << "policy loss" << lfmt::num(pl_mean, 10) << "    value loss" << lfmt::num(vl_mean, 10)
           << "    mean entropy" << lfmt::num(ent_mean, 8) << "    kl" << lfmt::num(kl_mean, 10) << "\n";
         o << "  " << lfmt::label("") << "ratio clipped " << lfmt::ratio(clipped, clip_total) << "    "

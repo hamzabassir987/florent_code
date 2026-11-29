@@ -339,6 +339,39 @@ struct TeacherImpl : torch::nn::Module {
         }
         return flat_inf[p];
     }
+    // The fused rollout forward's view of policy p (trunk_fn.hpp rollout_setup):
+    // device pointers, valid until the parameters are replaced (in-place
+    // updates are fine; call again after any update for the trunk's flat copy).
+    std::vector<torch::Tensor> roll_fcT = std::vector<torch::Tensor>(NUM_POLICIES), roll_oT = std::vector<torch::Tensor>(NUM_POLICIES);
+    RolloutJobPtrs rollout_job(int p) {
+        auto a = actors[p]->as<Actor>();
+        RolloutJobPtrs j;
+        j.p[0] = inference_flat(p).data_ptr<float>();
+        {   // transposed copies of the head weights (refreshed in place: pointers stay valid)
+            torch::NoGradGuard ng;
+            c10::InferenceMode off(false);
+            auto ft = a->fc->weight.detach().t(), ot = a->out->weight.detach().t();
+            if (!roll_fcT[p].defined() || roll_fcT[p].device() != ft.device()) { roll_fcT[p] = ft.contiguous().clone(); roll_oT[p] = ot.contiguous().clone(); }
+            else { roll_fcT[p].copy_(ft); roll_oT[p].copy_(ot); }
+        }
+        j.p[1] = roll_fcT[p].data_ptr<float>(); j.p[2] = a->fc->bias.data_ptr<float>();
+        j.p[3] = roll_oT[p].data_ptr<float>(); j.p[4] = a->out->bias.data_ptr<float>();
+        j.L = int(a->out->weight.size(0));
+        TORCH_CHECK(a->fc->weight.is_contiguous() && a->out->weight.is_contiguous() && a->fc->weight.size(1) == TRUNK_CH + florent_rl::actor_features(),
+                    "rollout_job: layout");
+        return j;
+    }
+    // actor_features() as a per-feature (scalar index, multiplier, clamped) map, in its column order
+    void rollout_feature_map(std::vector<int>& idx, std::vector<float>& mul, std::vector<int>& clamp) {
+        idx.clear(); mul.clear(); clamp.clear();
+        auto i = a_idx.cpu(), s = a_scale.cpu().flatten(), b = a_big.cpu(), h = a_huge.cpu();
+        auto s4 = scales4.cpu().flatten(), s6 = scales6.cpu().flatten();
+        for (int64_t k = 0; k < i.numel(); k++) { idx.push_back(int(i[k].item<int64_t>())); mul.push_back(s[k].item<float>()); clamp.push_back(0); }
+        for (int64_t k = 0; k < b.numel(); k++)
+            for (int64_t q = 0; q < s4.numel(); q++) { idx.push_back(int(b[k].item<int64_t>())); mul.push_back(s4[q].item<float>()); clamp.push_back(1); }
+        for (int64_t k = 0; k < h.numel(); k++)
+            for (int64_t q = 0; q < s6.numel(); q++) { idx.push_back(int(h[k].item<int64_t>())); mul.push_back(s6[q].item<float>()); clamp.push_back(1); }
+    }
     torch::Tensor logits_split(int p, const torch::Tensor& sp, const torch::Tensor& sc) {
         if (sp.is_cuda() && use_fused_trunk()) {
             auto a = actors[p]->as<Actor>();

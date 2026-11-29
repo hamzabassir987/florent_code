@@ -211,8 +211,16 @@ void Game::nearby_tiles(int a, int r2, std::vector<int>& out) const {
     out.clear();
     int v = VISION[ents[a].type];
     if (r2 < 0 || r2 > v) r2 = v;
-    for (int y = 0; y < H; y++)
-        for (int x = 0; x < W; x++)
+    if (r2 < 0) return;
+    // only the box that can hold tiles within r2 of the footprint (a core: 2x2),
+    // in the same row-major order as a scan of the whole map
+    const Entity& e = ents[a];
+    int rad = 0; while ((rad + 1) * (rad + 1) <= r2) rad++;
+    const int fx = e.type == CORE ? 1 : 0;
+    const int x0 = std::max(0, e.x - rad), x1 = std::min(W - 1, e.x + fx + rad);
+    const int y0 = std::max(0, e.y - rad), y1 = std::min(H - 1, e.y + fx + rad);
+    for (int y = y0; y <= y1; y++)
+        for (int x = x0; x <= x1; x++)
             if (dist2_from(a, x, y) <= r2) out.push_back(idx(x, y));
 }
 

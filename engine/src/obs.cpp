@@ -243,8 +243,24 @@ void ObsMemory::merge_store(const int64_t* store, int round) {
     }
 }
 
+// Key -> queue position / kept flag for the bus groups whose items come from the
+// whole memory (G_ORE, G_EATK, G_MINE): keys are < 2^15 (tile | code << 11 |
+// removal bit 14). Stamped per update call, so nothing is cleared between calls.
+namespace {
+struct KeyIndex {
+    static constexpr int KEYS = 1 << 15;
+    std::vector<uint32_t> pos_stamp, keep_stamp;
+    std::vector<int> pos;
+    uint32_t stamp = 0;
+    KeyIndex() : pos_stamp(3 * KEYS, 0), keep_stamp(3 * KEYS, 0), pos(3 * KEYS, 0) {}
+    void next() {
+        if (++stamp == 0) { std::fill(pos_stamp.begin(), pos_stamp.end(), 0u); std::fill(keep_stamp.begin(), keep_stamp.end(), 0u); stamp = 1; }
+    }
+};
+}  // namespace
+
 void ObsMemory::update(const Game& g, int actor) {
-    std::vector<int> tiles;
+    thread_local std::vector<int> tiles;
     g.nearby_tiles(actor, -1, tiles);
     const int round = g.round, enemy = 1 - team;
     const Entity& me = g.ents[actor];
@@ -344,7 +360,35 @@ void ObsMemory::update(const Game& g, int actor) {
         it->word = word;
         return *it;
     };
-    std::set<uint32_t> keep[BUS_GROUPS];
+    // G_ORE / G_EATK / G_MINE: positions and kept keys by direct index (the
+    // same result as find() / std::set, without the scans)
+    thread_local KeyIndex kx;
+    kx.next();
+    auto gi_of = [](int grp) { return grp == G_ORE ? 0 : grp == G_EATK ? 1 : 2; };
+    for (int grp : {G_ORE, G_EATK, G_MINE}) {
+        const int base = gi_of(grp) * KeyIndex::KEYS;
+        for (size_t i = 0; i < bus_q[grp].size(); i++) {
+            const uint32_t key = bus_q[grp][i].key;
+            if (key < uint32_t(KeyIndex::KEYS)) { kx.pos_stamp[base + key] = kx.stamp; kx.pos[base + key] = int(i); }
+        }
+    }
+    auto want_x = [&](int grp, uint32_t key, uint32_t word, bool remove) {
+        const int k = gi_of(grp) * KeyIndex::KEYS + int(key);
+        if (key >= uint32_t(KeyIndex::KEYS)) { want(grp, key, word, remove); return; }
+        if (kx.pos_stamp[k] == kx.stamp) { bus_q[grp][kx.pos[k]].word = word; return; }
+        BusItem n; n.key = key; n.word = word; n.due = round; n.remove = remove; n.anchor = -1;
+        kx.pos_stamp[k] = kx.stamp; kx.pos[k] = int(bus_q[grp].size());
+        bus_q[grp].push_back(n);
+    };
+    std::vector<uint32_t> keep_big[BUS_GROUPS];        // keys >= KEYS (none in practice)
+    auto keep_insert = [&](int grp, uint32_t key) {
+        if (key < uint32_t(KeyIndex::KEYS)) kx.keep_stamp[gi_of(grp) * KeyIndex::KEYS + key] = kx.stamp;
+        else keep_big[grp].push_back(key);
+    };
+    auto keep_count = [&](int grp, uint32_t key) {
+        if (key < uint32_t(KeyIndex::KEYS)) return kx.keep_stamp[gi_of(grp) * KeyIndex::KEYS + key] == kx.stamp;
+        return std::find(keep_big[grp].begin(), keep_big[grp].end(), key) != keep_big[grp].end();
+    };
     // our builders: own position (moved 2+ tiles since the last delivered post: due now); core status
     {
         std::vector<BusItem> q;
@@ -378,31 +422,34 @@ void ObsMemory::update(const Game& g, int actor) {
     for (int t = 0; t < N; t++) {
         if (terrain[t] == T_ORE_TI || terrain[t] == T_ORE_VO) {
             const uint32_t key = uint32_t(t) | (terrain[t] == T_ORE_VO ? 1u << 11 : 0u);
-            want(G_ORE, key, key, false); keep[G_ORE].insert(key);
+            want_x(G_ORE, key, key, false); keep_insert(G_ORE, key);
         }
-        if (emine[t]) { const uint32_t key = uint32_t(t) | uint32_t(EATK_MINE_CODE) << 11; want(G_EATK, key, key, false); keep[G_EATK].insert(key); }
+        if (emine[t]) { const uint32_t key = uint32_t(t) | uint32_t(EATK_MINE_CODE) << 11; want_x(G_EATK, key, key, false); keep_insert(G_EATK, key); }
         if (bld_id[t] < 0) continue;
         if (bld_team[t] == enemy) {
             const int c = code_of(EATK_TYPES, 5, bld_type[t]);
-            if (c >= 0) { const uint32_t key = uint32_t(t) | uint32_t(c) << 11; want(G_EATK, key, key, false); keep[G_EATK].insert(key); }
+            if (c >= 0) { const uint32_t key = uint32_t(t) | uint32_t(c) << 11; want_x(G_EATK, key, key, false); keep_insert(G_EATK, key); }
         } else if (bld_team[t] == team) {
             const int c = code_of(MINE_TYPES, 6, bld_type[t]);
-            if (c >= 0) { const uint32_t key = uint32_t(t) | uint32_t(c) << 11; want(G_MINE, key, key, false); keep[G_MINE].insert(key); }
+            if (c >= 0) { const uint32_t key = uint32_t(t) | uint32_t(c) << 11; want_x(G_MINE, key, key, false); keep_insert(G_MINE, key); }
         }
     }
-    for (auto& [t, c] : gone_eatk) { const uint32_t key = uint32_t(t) | uint32_t(c) << 11 | W_REMOVE; want(G_EATK, key, key, true); keep[G_EATK].insert(key); }
-    for (int t : gone_emine) { const uint32_t key = uint32_t(t) | uint32_t(EATK_MINE_CODE) << 11 | W_REMOVE; want(G_EATK, key, key, true); keep[G_EATK].insert(key); }
-    for (auto& [t, c] : gone_mine) { const uint32_t key = uint32_t(t) | uint32_t(c) << 11 | W_REMOVE; want(G_MINE, key, key, true); keep[G_MINE].insert(key); }
+    for (auto& [t, c] : gone_eatk) { const uint32_t key = uint32_t(t) | uint32_t(c) << 11 | W_REMOVE; want_x(G_EATK, key, key, true); keep_insert(G_EATK, key); }
+    for (int t : gone_emine) { const uint32_t key = uint32_t(t) | uint32_t(EATK_MINE_CODE) << 11 | W_REMOVE; want_x(G_EATK, key, key, true); keep_insert(G_EATK, key); }
+    for (auto& [t, c] : gone_mine) { const uint32_t key = uint32_t(t) | uint32_t(c) << 11 | W_REMOVE; want_x(G_MINE, key, key, true); keep_insert(G_MINE, key); }
     for (int grp : {G_ORE, G_EATK, G_MINE}) {
-        std::vector<BusItem> q;
-        for (auto& it : bus_q[grp]) if (keep[grp].count(it.key) || it.remove) q.push_back(it);   // removals stay until delivered
-        bus_q[grp] = q;
+        auto& q = bus_q[grp];
+        size_t o = 0;
+        for (size_t i = 0; i < q.size(); i++) if (keep_count(grp, q[i].key) || q[i].remove) { if (o != i) q[o] = q[i]; o++; }   // removals stay until delivered
+        q.resize(o);
     }
 
     // ---- delivery checks against the snapshot merged this turn
     for (int grp = 0; grp < BUS_GROUPS; grp++) {
-        std::vector<BusItem> q;
-        for (auto& it : bus_q[grp]) {
+        auto& bq = bus_q[grp];
+        size_t o = 0;
+        for (size_t i = 0; i < bq.size(); i++) {
+            BusItem it = bq[i];
             bool delivered;
             if (grp == G_ORE) delivered = snap_ore[it.key & 0x7FF] >> ((it.key >> 11) & 1) & 1;
             else if (grp == G_MYB || grp == G_EB) delivered = it.sent >= 0 && snap.count(uint32_t(grp) << 28 | it.sent_word);
@@ -414,9 +461,9 @@ void ObsMemory::update(const Game& g, int actor) {
             } else if (it.sent >= 0 && it.sent < round) {
                 it.due = round; it.sent = -1;                               // overwritten: send again
             }
-            q.push_back(it);
+            bq[o++] = it;
         }
-        bus_q[grp] = q;
+        bq.resize(o);
     }
     if (snap_spawn && round - last_spawn_react >= g_bus.spawn_cooldown) {
         last_spawn_react = round;
@@ -494,6 +541,25 @@ static bool has(const std::vector<int>& v, int x) {
     return false;
 }
 
+// ray_path's steps from (0, 0) for every boundary cell of the patch. A
+// boundary cell has max(|dx|, |dy|) = HALF, so the step is a multiple of
+// 1/HALF (exact in binary) and every partial sum x0 + k * step is exact: the
+// path from (x0, y0) is (x0, y0) + these offsets, bit for bit.
+namespace {
+struct RayTable {
+    // per boundary cell (dy + HALF) * PATCH + (dx + HALF): its offsets
+    std::vector<std::pair<int, int>> off[PATCH * PATCH];
+    RayTable() {
+        for (int dy = -HALF; dy <= HALF; dy++)
+            for (int dx = -HALF; dx <= HALF; dx++) {
+                if (std::abs(dx) != HALF && std::abs(dy) != HALF) continue;
+                ray_path(0, 0, dx, dy, RAY_LEN, off[(dy + HALF) * PATCH + (dx + HALF)]);
+            }
+    }
+};
+const RayTable& ray_table() { static const RayTable t; return t; }
+}  // namespace
+
 // Conveyor planner (identical in bots/econ/encoder.py, checked by obs_parity).
 // A line moves at most 1 stack per round and a harvester makes 1 per 4 rounds,
 // so a line takes at most LINE_CAP = 4 harvesters (see the loop below).
@@ -511,8 +577,10 @@ void ObsMemory::plan_paths(std::vector<int8_t>& plan) const {
     plan.assign(N, 0);
     static const int NX[4] = {0, 1, 0, -1}, NY[4] = {-1, 0, 1, 0};
     static const int8_t NDIR[4] = {1, 3, 5, 7};          // Dir codes of N, E, S, W (a local N below is the tile count)
-    std::vector<int> dist(N, -1), q, owner(N, -1), load(N, 0), path;
-    std::vector<char> blocked(N, 0);
+    thread_local std::vector<int> dist, q, owner, load, path;
+    thread_local std::vector<char> blocked;
+    dist.assign(N, -1); owner.assign(N, -1); load.assign(N, 0); blocked.assign(N, 0);
+    q.clear(); path.clear();
     q.reserve(N);
     auto passable = [&](int t) {
         if (blocked[t] || terrain[t] != T_EMPTY) return false;
@@ -636,7 +704,9 @@ void encode_actor(const Game& g, const ObsMemory& m, int actor,
     // Channels 0/1 = possible own/enemy reach; 2/3 = confirmed own/enemy geometry.
     bool friendly_reaches_enemy_core = false, friendly_confirmed = false;
     bool enemy_reaches_friendly_core = false, enemy_confirmed = false;
-    std::vector<int> turret_ids;
+    thread_local std::vector<int> turret_ids;
+    thread_local std::vector<std::pair<int, int>> targets;
+    turret_ids.clear();
     for (int t = 0; t < m.W * m.H; t++) {
         int id = m.bld_id[t], type = m.bld_type[t], dir = m.bld_dir[t];
         if (id < 0 || dir <= C || dir > NW) continue;
@@ -646,7 +716,6 @@ void encode_actor(const Game& g, const ObsMemory& m, int actor,
         if (duplicate) continue;
         turret_ids.push_back(id);
         int tx = t % m.W, ty = t / m.W;
-        std::vector<std::pair<int, int>> targets;
         g.attack_tiles(type, tx, ty, dir, targets);
         for (const auto& target : targets) {
             int x = target.first, y = target.second;
@@ -697,20 +766,23 @@ void encode_actor(const Game& g, const ObsMemory& m, int actor,
     }
 
     // edge rays: one per boundary cell of the patch, along the radial direction
+    const RayTable& rays = ray_table();
     for (int dy = -HALF; dy <= HALF; dy++) {
         for (int dx = -HALF; dx <= HALF; dx++) {
             if (std::abs(dx) != HALF && std::abs(dy) != HALF) continue;
             int32_t v[CH_RAY] = {0};
             int bx = cx + dx, by = cy + dy;
             if (g.inb(bx, by)) {
-                std::vector<std::pair<int, int>> path;
-                ray_path(bx, by, dx, dy, RAY_LEN, path);
-                std::vector<int> seen_b, seen_u;
+                const auto& path = rays.off[(dy + HALF) * PATCH + (dx + HALF)];
+                // ids already counted on this ray (at most one per step)
+                int seen_b[RAY_LEN], seen_u[RAY_LEN], nb = 0, nu = 0;
+                auto seen = [](const int* a, int n, int x) { for (int i = 0; i < n; i++) if (a[i] == x) return true; return false; };
                 int step = 0;
-                for (auto& p : path) {
-                    if (!g.inb(p.first, p.second)) break;   // stop at the map edge
+                for (auto& o : path) {
+                    const int px = bx + o.first, py = by + o.second;
+                    if (!g.inb(px, py)) break;   // stop at the map edge
                     step++;
-                    int t = p.second * g.W + p.first;
+                    int t = py * g.W + px;
                     int ter = m.terrain[t];
                     if (!v[0] && (ter == T_WALL || ter == T_VOID)) v[0] = step;
                     if (!v[1] && ter == T_UNKNOWN) v[1] = step;
@@ -718,8 +790,8 @@ void encode_actor(const Game& g, const ObsMemory& m, int actor,
                     if (ter == T_ORE_VO) v[3]++;
                     if (ter == T_UNKNOWN) v[10]++;
                     int bid = m.bld_id[t];
-                    if (bid >= 0 && !has(seen_b, bid)) {
-                        seen_b.push_back(bid);
+                    if (bid >= 0 && !seen(seen_b, nb, bid)) {
+                        seen_b[nb++] = bid;
                         bool own = m.bld_team[t] == team;
                         if (own) v[4]++; else v[5]++;
                         int bt = m.bld_type[t];
@@ -727,8 +799,8 @@ void encode_actor(const Game& g, const ObsMemory& m, int actor,
                         if (bt == HARVESTER) { if (own) v[8]++; else v[9]++; }
                     }
                     int uid = m.bot_id[t];
-                    if (uid >= 0 && !has(seen_u, uid)) {
-                        seen_u.push_back(uid);
+                    if (uid >= 0 && !seen(seen_u, nu, uid)) {
+                        seen_u[nu++] = uid;
                         if (m.bot_team[t] == team) v[6]++; else v[7]++;
                     }
                 }
@@ -740,7 +812,7 @@ void encode_actor(const Game& g, const ObsMemory& m, int actor,
 
     // planned conveyor paths (builders only)
     if (e.type == BUILDER) {
-        std::vector<int8_t> plan;
+        thread_local std::vector<int8_t> plan;
         m.plan_paths(plan);
         for (int dy = -HALF; dy <= HALF; dy++)
             for (int dx = -HALF; dx <= HALF; dx++) {
