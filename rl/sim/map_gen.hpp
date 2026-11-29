@@ -6,7 +6,7 @@
 //    right), 2 = mirror y (top / bottom), as the file's field 5;
 //  * walls in small mirrored clusters (wall_lo..wall_hi of the tiles);
 //  * ore in mirrored clusters: Titanium 8..36, Voltium 0..6 (even counts);
-//  * a pit (with probability pit_share, mirror maps only): a void band 1..2
+//  * a pit (with probability pit_share, mirror maps only): a void band 1..4
 //    tiles wide through the middle, on the mirror axis, as the real pit maps;
 //  * cores: core B is core A's mirror; their footprints core_gap tiles apart
 //    (Chebyshev, random 4..core_gap, capped at 24; -1: random 7..21 like the real maps). On a pit map the cores
