@@ -326,6 +326,8 @@ def sentinel_gate(api):
     tile (the first legal tile / direction), else None. As sentinel_gate in C++."""
     if _type(api) != BUILDER or api.targets is None:
         return None
+    if api.ct.get_global_ammo() < 10:        # no ammo for one shot: no gate call (as C++)
+        return None
     _, _, _, _, build, tiles = builder_opts(api)
     st = BUILD_ORDER.index(SENTINEL)
     for i, (x, y) in enumerate(tiles):

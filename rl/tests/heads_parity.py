@@ -80,6 +80,11 @@ class EngineCt:
         self.L.fe_team(self.g, self.e[2], o)
         return o[1]
 
+    def get_global_ammo(self):
+        o = (ctypes.c_int * 8)()
+        self.L.fe_team(self.g, self.e[2], o)
+        return o[2]
+
     def can_spawn(self, p): return self.L.fe_can_spawn(self.g, self.a, p.x, p.y) == 0
     def can_convert_ammo(self, n): return self.L.fe_can_convert(self.g, self.a, n) == 0
     def can_move(self, d): return self.L.fe_can_move(self.g, self.a, self._dir(d)) == 0

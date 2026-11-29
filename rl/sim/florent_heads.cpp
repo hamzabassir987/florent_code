@@ -238,6 +238,7 @@ bool has_choice(const Game& g, int a, const int8_t* plan4, int own_launchers, co
 
 bool sentinel_gate(const Game& g, int a, const int8_t* plan4, int own_launchers, const Targets* tg, Candidate& build) {
     if (a < 0 || a >= int(g.ents.size()) || !g.ents[a].alive || g.ents[a].type != BUILDER || !tg) return false;
+    if (g.teams[g.ents[a].team].ammo < 10) return false;   // no ammo for one shot: no gate call
     BuilderOpts o; builder_opts(g, a, o, plan4, own_launchers, tg);
     const int st = 4;                                  // BUILD_ORDER index of SENTINEL
     for (int i = 0; i < 4; i++)
