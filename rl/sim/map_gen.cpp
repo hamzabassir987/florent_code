@@ -104,7 +104,7 @@ bool try_generate(const MapGenParams& P, std::mt19937_64& rng, Map& m) {
     if (pit) {
         const int len = (m.sym == 1) ? m.W : m.H;
         std::vector<int> ws;
-        for (int w = 1; w <= 4; w++) if ((len - w) % 2 == 0) ws.push_back(w);
+        for (int w = 1; w <= 2; w++) if ((len - w) % 2 == 0) ws.push_back(w);   // <= 2: launchable (wider pits kill launched units)
         m.pit_w = ws[ri(rng, 0, int(ws.size()) - 1)];
         m.pit_at = (len - m.pit_w) / 2;
         m.pit_axis = (m.sym == 1) ? 0 : 1;
