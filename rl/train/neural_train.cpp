@@ -544,10 +544,10 @@ static void advance(Slot& s, const Setup& S, int stretch, bool restart, bool tra
             re.terminal = m.game.over;
             // a coin-flip finish is a draw in training: reward 0 for both teams
             if (m.game.over && m.game.win_condition != "coinflip") re.reward = float(m.terminal_reward(0));
-            if (S.K->ti_shaping > 0.f) {                     // potential-based: gamma * phi' - phi (phi' = 0 at the end)
+            if (S.K->ti_shaping > 0.f) {                     // Ti reward: this round's (Ti collected by A - by B) / 1000, kept (no take-back)
                 const auto& T = m.game.teams;
-                const float phi = m.game.over ? 0.f : float(T[0].ti_collected - T[1].ti_collected) / 1000.f;
-                re.reward += S.K->ti_shaping * (GAMMA * phi - s.phi_prev);
+                const float phi = float(T[0].ti_collected - T[1].ti_collected) / 1000.f;
+                re.reward += S.K->ti_shaping * (phi - s.phi_prev);
             }
             if (s.snap_ok && S.K->snap_event > 0.f && !m.game.over) check_events(s);
         }

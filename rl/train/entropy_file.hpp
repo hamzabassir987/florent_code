@@ -75,8 +75,8 @@ struct Knobs {
     // snap_random_p every snap_every rounds), mirrored when snap_mirror
     float fresh_share = 1.f, snap_random_p = 0.f;
     bool snap_mirror = true;
-    // potential-based shaping: reward ti_shaping * (gamma * phi' - phi) per round,
-    // phi = (Ti collected by A - by B) / 1000 (0 once the game is over)
+    // Ti reward: ti_shaping * (this round's Ti collected by A - by B) / 1000 per
+    // round (team A's view; B gets the negative), added to the +-1 result, never taken back
     float ti_shaping = 0.f;
 };
 

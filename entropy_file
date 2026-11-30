@@ -88,10 +88,10 @@ snap_mb 2000
 fresh_share 0.25
 snap_random_p 0.25
 snap_mirror 1
-# reward shaping: ti_shaping * (gamma * phi' - phi) per round with
-# phi = (Ti collected by A - by B) / 1000; potential-based (does not change
-# which strategy is best), 0 = off
-ti_shaping 0.5
+# Ti reward: ti_shaping * (Ti collected this round by A - by B) / 1000 per round,
+# on top of the +-1 result and never taken back (a 300 Ti lead over the window
+# = 0.3 * ti_shaping); 0 = off
+ti_shaping 1
 
 # walled generated maps: maze_share long turning walls, squeeze_share wall
 # lines with only 1-tile gaps (about a quarter of the generated maps together)
