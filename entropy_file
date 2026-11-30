@@ -58,6 +58,16 @@ sentinel_fire      0.006
 launcher_mode      0.006
 launcher_bot       0.006
 launcher_dest      0.006
+builder_msg0       0.006
+builder_msg1       0.006
+builder_msg2       0.006
+builder_msg3       0.006
+builder_msg4       0.006
+builder_msg5       0.006
+builder_msg6       0.006
+builder_msg7       0.006
+builder_msg8       0.006
+builder_msg9       0.006
 
 # start-state curriculum: shares of new training games that start from a saved
 # mid-game state instead of round 0 (the rest: normal games). Each state is
