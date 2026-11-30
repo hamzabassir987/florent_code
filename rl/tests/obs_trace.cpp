@@ -1,0 +1,48 @@
+// Replays a logged game (.game + .map26) and prints, for one unit id, its
+// position, action and navigation / economy / clock inputs each round.
+//   obs_trace GAME MAP ID [ROUNDS]
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <sstream>
+#include "../sim/florent_game.hpp"
+using namespace florent_rl;
+int main(int argc, char** argv) {
+    if (argc < 4) { std::cerr << "usage: obs_trace GAME MAP ID\n"; return 2; }
+    std::ifstream f(argv[1]); std::string line, k; uint64_t seed = 0; int maxt = 200;
+    std::map<int, std::map<int, std::vector<Candidate>>> acts;   // round -> id -> actions
+    while (std::getline(f, line)) {
+        std::istringstream is(line); is >> k;
+        if (k == "seed") is >> seed;
+        else if (k == "max_turns") is >> maxt;
+        else if (k == "actions") break;
+    }
+    int r, id, kd, a, b, c, d;
+    while (f >> r >> id >> kd >> a >> b >> c >> d) acts[r][id].push_back({ActionKind(kd), a, b, c, d});
+    const int want = std::atoi(argv[3]);
+    Match m; if (!m.load(argv[2], seed)) { std::cerr << "bad map\n"; return 3; }
+    m.reset(); m.game.max_turns = maxt;
+    while (!m.game.over) {
+        for (int u : m.acting_units()) {
+            if (u >= int(m.game.ents.size()) || !m.game.ents[u].alive) continue;
+            const auto& e = m.game.ents[u];
+            m.observe(u);
+            if (e.id == want) {
+                std::vector<float> o; m.encode_only(u, o);
+                const float* s = o.data() + fe::ACTOR_SPATIAL;
+                std::cout << "r" << m.game.round << " (" << e.x << "," << e.y << ") clk " << s[fe::S_CLOCK] << " r9 " << s[9] << " nav";
+                for (int t = 0; t < fe::NAV_TARGETS; t++) {
+                    std::cout << " [" << s[fe::S_NAV + 5 * t];
+                    for (int j = 1; j < 5; j++) std::cout << (s[fe::S_NAV + 5 * t + j] ? "NESW"[j - 1] : '.');
+                    std::cout << "]";
+                }
+                std::cout << " econ " << s[fe::S_ECON] << "/" << s[fe::S_ECON + 1] << "/" << s[fe::S_ECON + 2] << " ti " << m.game.teams[e.team].ti << " act";
+                for (auto& cd : acts[m.game.round][e.id]) std::cout << " " << int(cd.kind) << ":" << cd.a << "," << cd.b << "," << cd.c;
+                std::cout << "\n";
+            }
+            for (auto& cd : acts[m.game.round][e.id]) m.act(u, cd);
+        }
+        m.game.end_round();
+    }
+    std::cout << "winner " << m.game.winner << " ti " << m.game.teams[0].ti_collected << "/" << m.game.teams[1].ti_collected << "\n";
+}
