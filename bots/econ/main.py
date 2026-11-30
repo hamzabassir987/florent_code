@@ -414,7 +414,7 @@ class Player:
             # a local float teacher uses its separate gate network (P_SENTINEL)
             lg = self.student.logits(p, raw)
             nb = sum(HEADS.HEAD_SIZE[h] for h in HEADS.POLICY_HEADS[HEADS.P_BUILDER])
-            nb_old = nb - 2 * HEADS.MSG_BITS          # a student from before the intention heads
+            nb_old = nb - HEADS.MSG_BITS              # a student from before the intention head
             if len(lg) >= nb + 2:
                 gl = lg[nb:nb + 2]
             elif len(lg) == nb_old + 2:

@@ -10,13 +10,13 @@ import math
 # head ids and sizes (checkpoint ABI, same order as the C++ enum)
 (HC_SPAWN, HC_CONVERT, HB_MODE, HB_MOVE, HB_BTYPE, HB_BTILE, HB_BDIR, HB_ATTACK, HB_HEAL,
  HB_DESTROY, HG_MODE, HG_FIRE, HG_ROTATE, HS_MODE, HS_FIRE, HL_MODE, HL_BOT, HL_DEST) = range(18)
-HB_MSG0 = 18                      # builder intention: 10 two-option heads HB_MSG0..HB_MSG0+9
+HB_MSG = 18                       # builder intention: one head, 10 options (msg = 1 << choice)
 MSG_BITS, MSG_PERIOD = 10, 5
-HEAD_SIZE = [13, 5, 6, 4, 9, 4, 8, 4, 4, 4, 3, 5, 8, 2, 5, 2, 8, 120] + [2] * MSG_BITS
+HEAD_SIZE = [13, 5, 6, 4, 9, 4, 8, 4, 4, 4, 3, 5, 8, 2, 5, 2, 8, 120, MSG_BITS]
 P_CORE, P_BUILDER, P_GUNNER, P_SENTINEL, P_LAUNCHER = range(5)
 POLICY_HEADS = [
     [HC_SPAWN, HC_CONVERT],
-    [HB_MODE, HB_MOVE, HB_BTYPE, HB_BTILE, HB_BDIR, HB_ATTACK, HB_HEAL, HB_DESTROY] + [HB_MSG0 + b for b in range(MSG_BITS)],
+    [HB_MODE, HB_MOVE, HB_BTYPE, HB_BTILE, HB_BDIR, HB_ATTACK, HB_HEAL, HB_DESTROY, HB_MSG],
     [HG_MODE, HG_FIRE, HG_ROTATE],
     [HS_MODE, HS_FIRE],
     [HL_MODE, HL_BOT, HL_DEST],
@@ -390,17 +390,12 @@ def msg_turn(rnd, entity_id):
 
 
 def decide_msg(builder_logits, choose=None):
-    """10 intention bits from the builder logit row: (msg, records). As decide_msg in C++."""
+    """One of 10 intentions from the builder logit row: (msg = 1 << choice, records). As decide_msg in C++."""
     choose = choose or (lambda head, l, m: argmax_choice(l, m))
-    msg, records = 0, []
-    for b in range(MSG_BITS):
-        h = HB_MSG0 + b
-        off = head_offset(P_BUILDER, h)
-        c, lp = choose(h, list(builder_logits[off:off + 2]), [1, 1])
-        records.append((h, [1, 1], c, lp))
-        if c == 1:
-            msg |= 1 << b
-    return msg, records
+    off = head_offset(P_BUILDER, HB_MSG)
+    mask = [1] * MSG_BITS
+    c, lp = choose(HB_MSG, list(builder_logits[off:off + MSG_BITS]), mask)
+    return 1 << c, [(HB_MSG, mask, c, lp)]
 
 
 def needs_forward(api, has_choice):

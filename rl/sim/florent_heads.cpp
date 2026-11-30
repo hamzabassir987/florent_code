@@ -15,8 +15,7 @@ static bool directional(int t) { return t == CONVEYOR || t == SPLITTER || t == G
 
 static const std::vector<int> HEADS[NUM_POLICIES] = {
     {HC_SPAWN, HC_CONVERT},
-    {HB_MODE, HB_MOVE, HB_BTYPE, HB_BTILE, HB_BDIR, HB_ATTACK, HB_HEAL, HB_DESTROY,
-     HB_MSG0, HB_MSG1, HB_MSG2, HB_MSG3, HB_MSG4, HB_MSG5, HB_MSG6, HB_MSG7, HB_MSG8, HB_MSG9},
+    {HB_MODE, HB_MOVE, HB_BTYPE, HB_BTILE, HB_BDIR, HB_ATTACK, HB_HEAL, HB_DESTROY, HB_MSG},
     {HG_MODE, HG_FIRE, HG_ROTATE},
     {HS_MODE, HS_FIRE},
     {HL_MODE, HL_BOT, HL_DEST},
@@ -280,13 +279,10 @@ bool msg_turn(int round, int entity_id) { return ((round + entity_id) % MSG_PERI
 
 Decision decide_msg(const float* builder_logits, const Chooser& choose, uint16_t& msg) {
     Decision d;
-    msg = 0;
-    for (int b = 0; b < MSG_BITS; b++) {
-        HeadRecord r; r.head = HB_MSG0 + b; r.mask = {1, 1};
-        r.choice = choose(r.head, builder_logits + head_offset(P_BUILDER, r.head), r.mask, r.logp);
-        if (r.choice == 1) msg |= uint16_t(1u << b);
-        d.records.push_back(r);
-    }
+    HeadRecord r; r.head = HB_MSG; r.mask.assign(MSG_BITS, 1);
+    r.choice = choose(r.head, builder_logits + head_offset(P_BUILDER, HB_MSG), r.mask, r.logp);
+    msg = uint16_t(1u << r.choice);
+    d.records.push_back(r);
     return d;
 }
 

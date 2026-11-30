@@ -38,13 +38,11 @@ enum HeadId : int {
     HL_MODE,           // 2: wait, launch
     HL_BOT,            // 8: neighbours, row-major over dy, dx in [-1, 1]
     HL_DEST,           // 120: row-major over dy, dx in [-5, 5], centre excluded
-    // builder intention: 10 bits (2 options each), chosen every MSG_PERIOD rounds
-    HB_MSG0, HB_MSG1, HB_MSG2, HB_MSG3, HB_MSG4, HB_MSG5, HB_MSG6, HB_MSG7, HB_MSG8, HB_MSG9,
+    HB_MSG,            // 10: the builder's intention, one of MSG_BITS, chosen every MSG_PERIOD rounds
     NUM_HEAD_IDS
 };
 
-constexpr int HEAD_SIZE[NUM_HEAD_IDS] = {13, 5, 6, 4, 9, 4, 8, 4, 4, 4, 3, 5, 8, 2, 5, 2, 8, 120,
-                                         2, 2, 2, 2, 2, 2, 2, 2, 2, 2};
+constexpr int HEAD_SIZE[NUM_HEAD_IDS] = {13, 5, 6, 4, 9, 4, 8, 4, 4, 4, 3, 5, 8, 2, 5, 2, 8, 120, 10};
 
 // Policy (model) per acting type, and the heads each policy owns, in logit order.
 enum PolicyId : int { P_CORE = 0, P_BUILDER, P_GUNNER, P_SENTINEL, P_LAUNCHER, NUM_POLICIES };
@@ -120,9 +118,10 @@ bool sentinel_gate(const fe::Game& g, int actor, const int8_t* plan4, int own_la
 Decision decide_gate(const float* gate_logits, const Chooser& choose, const Candidate& build);
 
 // Builder intention (docs/team-memory.md): on its turns where (round + entity
-// id) % MSG_PERIOD == 0 a builder chooses 10 bits (heads HB_MSG0..9, one
-// 2-option head per bit) from its builder logit row; they ride on its position
-// posts and are shown to teammates (actor input C_MSG). Same in heads.py.
+// id) % MSG_PERIOD == 0 a builder chooses one of 10 intentions (head HB_MSG)
+// from its builder logit row; msg = 1 << choice (one-hot over the 10 message
+// bits, 0 = none chosen yet) rides on its position posts and is shown to
+// teammates (actor input C_MSG). Same in heads.py.
 bool msg_turn(int round, int entity_id);
 Decision decide_msg(const float* builder_logits, const Chooser& choose, uint16_t& msg);
 }  // namespace florent_rl

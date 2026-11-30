@@ -47,7 +47,7 @@ into slot base + (id + round) % size):
 
 | slots  | group                    | content |
 |--------|--------------------------|---------|
-| 0..3   | our builders' positions  | tag = id % 63 (bits 11..16), the builder's 10-bit intention (bits 17..26), round & 7 (bits 27..29), no symmetry bits; tag 63 = the core's status (bit 17 = under attack); receivers forget them after 7 rounds |
+| 0..3   | our builders' positions  | tag = id % 63 (bits 11..16), the builder's 10-bit intention (bits 17..26, one-hot: the chosen one of 10, 0 = none yet), round & 7 (bits 27..29), no symmetry bits; tag 63 = the core's status (bit 17 = under attack); receivers forget them after 7 rounds |
 | 4..5   | enemy builder sightings  | tag, round as above; receivers forget them after 10 rounds |
 | 6..9   | ore clusters             | bit 11 kind (0 Ti, 1 Vo), bits 12..26 the other cells of the 4x4 block |
 | 10..13 | enemy attacking buildings| bits 11..13 core, gunner, sentinel, launcher, spike; bit 14 removal |
@@ -59,7 +59,7 @@ hold the round. Core status (tag 63) bit 17 = our core is under attack (its HP
 dropped or an enemy is in its view); actor scalar 15 = rounds since the last
 alarm (cap 15).
 
-- Intentions: a builder chooses a 10-bit intention every 5 rounds (its intention
+- Intentions: a builder chooses one of 10 intentions every 5 rounds (its intention
   head); it rides on the builder's position post (re-posted at once when it
   changes). Receivers keep the latest per tag; the actor input C_MSG shows each
   teammate builder's intention on its remembered tile, S_MYMSG the unit's own.
