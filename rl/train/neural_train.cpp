@@ -261,6 +261,7 @@ struct Slot {
     const float* lg = nullptr;                            // its logits row after the forward
     bool recorded = false;                                // the last decision was recorded
     bool gate = false; Candidate gate_build;              // the waiting builder asks the sentinel gate first
+    bool msg_only = false;                                // the waiting builder only chooses its intention (no other choice)
     // play setup
     int net_of[2] = {0, 0}; bool greedy = false, record = true;
     std::vector<ActionLine>* log = nullptr;
@@ -477,7 +478,12 @@ static void advance(Slot& s, const Setup& S, int stretch, bool restart, bool tra
             CPA(s, CP_TARGETS, t2); CPT(t3);
             const bool choice = has_choice(m.game, a, s.plan4, s.own_launchers, &s.tg);
             CPA(s, CP_CHOICE, t3);
-            if (!choice) { s.pos++; continue; }   // only wait: no forward
+            // only wait: no forward, unless it is the builder's intention turn
+            s.msg_only = false;
+            if (!choice) {
+                if (!needs_forward(m.game, a, false)) { s.pos++; continue; }
+                s.msg_only = true;
+            }
             s.oob += oob;
             CPT(t4);
             if (s.pk) s.pk_n = pack_actor_row(s.in_sp, fe::ACTOR_SPATIAL, s.pk);   // fused rollout: only the nonzero bytes cross PCIe
@@ -487,7 +493,7 @@ static void advance(Slot& s, const Setup& S, int stretch, bool restart, bool tra
             // network (P_SENTINEL, on this builder's input) first; "no": a second
             // forward, the builder network, on the same input (play_decision)
             CPT(t5);
-            s.gate = p == P_BUILDER && sentinel_gate(m.game, a, s.plan4, s.own_launchers, &s.tg, s.gate_build);
+            s.gate = !s.msg_only && p == P_BUILDER && sentinel_gate(m.game, a, s.plan4, s.own_launchers, &s.tg, s.gate_build);
             CPA(s, CP_GATE, t5);
             if (s.gate) s.policy = P_SENTINEL;
             return;
@@ -565,8 +571,10 @@ static void play_decision(Slot& s, const Setup& S, bool train) {
         return s.greedy ? argmax_choice(l, mk, lp) : sample_masked(l, mk, s.rng, lp);
     };
     CPT(td0);
+    // decide_turn: the builder's intention too on its intention turns (recorded with
+    // this decision; a sentinel placed by the gate skips it)
     Decision d = gate ? decide_gate(s.lg + head_offset(P_SENTINEL, HS_MODE), chooser, s.gate_build)
-                      : decide(m.game, a, s.lg, chooser, s.plan4, s.own_launchers, &s.tg);
+                      : decide_turn(m.game, a, s.lg, chooser, s.plan4, s.own_launchers, &s.tg, &m.memories.at(a), s.msg_only);
     CPA(s, CP_DECIDE, td0); CPT(ta0);
     for (auto& c : d.actions) {
         const int k = int(c.kind);

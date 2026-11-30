@@ -61,7 +61,7 @@ class EngineCt:
         return self.e[2] if eid is None else self.ent(self.idx(eid))[2]
 
     def get_direction(self, eid=None):
-        d = self.e[8]
+        d = self.e[8] if eid is None else self.ent(self.idx(eid))[8]
         return next(x for x in Direction if x.delta() == H.DXY[d])
 
     def get_pit(self):
@@ -290,6 +290,30 @@ def main():
                     stats["mismatch"] += 1
                     if stats["mismatch"] < 6:
                         print("DECIDE mismatch r", r, "type", typ, "\n  C++", c_acts, c_recs[:3], "\n  Py ", p_acts2, p_recs2[:3])
+                if p == H.P_BUILDER:            # intention bits: on msg turns, both sides agree
+                    aid = ct.e[0]
+                    if L.rl_msg_turn(r, aid) != int(H.msg_turn(r, aid)):
+                        stats["mismatch"] += 1
+                    if H.msg_turn(r, aid):
+                        cm = L.rl_decide_msg((ctypes.c_float * len(logits))(*logits))
+                        pm, _ = H.decide_msg(logits)
+                        stats["msg_turns"] = stats.get("msg_turns", 0) + 1
+                        if cm != pm:
+                            stats["mismatch"] += 1
+                    # the conveyor end rule on the 4 neighbour tiles, every direction
+                    ax, ay = ct.e[3], ct.e[4]
+                    for dx, dy in ((0, -1), (1, 0), (0, 1), (-1, 0)):
+                        for d in (1, 3, 5, 7):
+                            x, y = ax + dx, ay + dy
+                            if api.inb(x, y):
+                                cv = L.rl_conveyor_end_ok(g, a, x, y, d)
+                                pv = int(H.conveyor_end_ok(api, x, y, d))
+                                stats["conv_end_checks"] = stats.get("conv_end_checks", 0) + 1
+                                stats["conv_end_ok"] = stats.get("conv_end_ok", 0) + cv
+                                if cv != pv:
+                                    stats["mismatch"] += 1
+                                    if stats["mismatch"] < 6:
+                                        print("conveyor_end_ok mismatch", (x, y, d), cv, pv)
                 for act in c_acts:
                     if L.rl_apply(g, a, *act) != 0:
                         print("apply failed", act)

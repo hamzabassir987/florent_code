@@ -42,14 +42,15 @@ static void play_round(Match& m) {
         int8_t plan4[4]; plan4_from_obs(obs.data(), plan4);
         const int own_l = m.memories.at(a).own_count(fe::LAUNCHER);
         Targets tg; targets_from_memory(m.memories.at(a), tg);
-        if (!has_choice(m.game, a, plan4, own_l, &tg)) continue;
+        const bool choice = has_choice(m.game, a, plan4, own_l, &tg);
+        if (!needs_forward(m.game, a, choice)) continue;
         Candidate gb;
-        if (p == P_BUILDER && sentinel_gate(m.game, a, plan4, own_l, &tg, gb)) {
+        if (choice && p == P_BUILDER && sentinel_gate(m.game, a, plan4, own_l, &tg, gb)) {
             auto gl = logits(P_SENTINEL, obs);
             Decision d = decide_gate(gl.data() + head_offset(P_SENTINEL, HS_MODE), greedy, gb);
             if (!d.actions.empty()) { for (auto& c : d.actions) m.act(a, c); continue; }
         }
-        for (auto& c : decide(m.game, a, logits(p, obs).data(), greedy, plan4, own_l, &tg).actions) m.act(a, c);
+        for (auto& c : decide_turn(m.game, a, logits(p, obs).data(), greedy, plan4, own_l, &tg, &m.memories.at(a), !choice).actions) m.act(a, c);
     }
     m.game.end_round();
 }
@@ -74,6 +75,8 @@ static uint64_t fingerprint(const Match& m) {
         for (auto v : mm.seen_round) mix(v);
         for (auto v : mm.bld_hp) mix(v);
         for (const auto& q : mm.bus_q) for (const auto& b : q) { mix(b.key); mix(b.word); mix(b.due); mix(b.sent); }
+        mix(mm.my_msg); for (auto v : mm.tag_msg) mix(v);
+        for (auto v : mm.conv_lost) mix(v);
     }
     return h;
 }

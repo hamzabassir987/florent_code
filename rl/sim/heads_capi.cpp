@@ -48,6 +48,15 @@ int rl_gate(fe::Game* g, int a, const int* plan4, int own_launchers, const int* 
     out5[0] = int(c.kind); out5[1] = c.a; out5[2] = c.b; out5[3] = c.c; out5[4] = c.d;
     return 1;
 }
+// intention bits from a builder logit row (argmax): returns the 10-bit message
+int rl_decide_msg(const float* logits) {
+    uint16_t msg = 0;
+    Chooser ch = [](int, const float* l, const std::vector<uint8_t>& m, float& lp) { return argmax_choice(l, m, lp); };
+    decide_msg(logits, ch, msg);
+    return msg;
+}
+int rl_msg_turn(int round, int id) { return msg_turn(round, id) ? 1 : 0; }
+int rl_conveyor_end_ok(fe::Game* g, int a, int x, int y, int d) { return conveyor_end_ok(*g, a, x, y, d) ? 1 : 0; }
 int rl_spike(fe::Game* g, int a, int* xy, int first) { Candidate c; if (!spike_action(*g, a, c, first != 0)) return 0; xy[0] = c.a; xy[1] = c.b; return 1; }
 int rl_apply(fe::Game* g, int a, int kind, int p, int q, int r, int s) { Candidate c{ActionKind(kind), p, q, r, s}; return apply_candidate(*g, a, c); }
 }

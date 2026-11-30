@@ -116,7 +116,8 @@ struct StepIO {
 struct CriticRec { std::vector<uint8_t> sp; std::vector<int32_t> sc; float v = 0; };
 struct GameStep { std::vector<int> order; size_t pos = 0; bool in_round = false; int rounds = 0; bool active = true; };
 struct Pend { int a = -1, p = -1; uint8_t* sp = nullptr; int16_t* sc = nullptr; int8_t plan4[4] = {0, 0, 0, 0}; int own_l = 0; Targets tg;
-             bool gate = false; Candidate gb; };   // gate: a builder that can build an aimed sentinel (sentinel_gate)
+             bool gate = false; Candidate gb;     // gate: a builder that can build an aimed sentinel (sentinel_gate)
+             bool msg_only = false; };            // only the builder's intention this turn (no other choice)
 
 static Chooser greedy() {
     return [](int, const float* l, const std::vector<uint8_t>& m, float& lp) { return argmax_choice(l, m, lp); };
@@ -232,9 +233,10 @@ int main(int argc, char** argv) {
                 plan4_from_obs(pd.sp, pd.plan4);
                 pd.own_l = m.memories.at(a).own_count(fe::LAUNCHER);
                 targets_from_memory(m.memories.at(a), pd.tg);
-                if (!has_choice(m.game, a, pd.plan4, pd.own_l, &pd.tg)) { gs.pos++; continue; }
-                pd.a = a; pd.p = p;
-                pd.gate = p == P_BUILDER && sentinel_gate(m.game, a, pd.plan4, pd.own_l, &pd.tg, pd.gb);
+                const bool choice = has_choice(m.game, a, pd.plan4, pd.own_l, &pd.tg);
+                if (!needs_forward(m.game, a, choice)) { gs.pos++; continue; }
+                pd.a = a; pd.p = p; pd.msg_only = !choice;
+                pd.gate = choice && p == P_BUILDER && sentinel_gate(m.game, a, pd.plan4, pd.own_l, &pd.tg, pd.gb);
                 return true;
             }
             m.game.end_round(); gs.in_round = false; gs.rounds++;
@@ -358,8 +360,8 @@ int main(int argc, char** argv) {
                             ghr[gi].push_back({HS_MODE, grow[gi], P_SENTINEL, gm, smoothed_label(og, gm, CAP, FLOOR)});
                         if (place) { m.act(pd.a, pd.gb); gplaced[gi]++; nsamp[gi]++; gs[gi].pos++; continue; }
                     }
-                    Decision dt = decide(m.game, pd.a, ol, greedy(), pd.plan4, pd.own_l, &pd.tg);
-                    Decision ds = decide(m.game, pd.a, nl, greedy(), pd.plan4, pd.own_l, &pd.tg);
+                    Decision dt = decide_turn(m.game, pd.a, ol, greedy(), pd.plan4, pd.own_l, &pd.tg, nullptr, pd.msg_only);
+                    Decision ds = decide_turn(m.game, pd.a, nl, greedy(), pd.plan4, pd.own_l, &pd.tg, nullptr, pd.msg_only);
                     gcomp[gi]++;
                     bool same = dt.actions.size() == ds.actions.size();
                     for (size_t j = 0; same && j < dt.actions.size(); j++) {
@@ -373,14 +375,14 @@ int main(int argc, char** argv) {
                     const float* L = old_plays ? ol : nl;
                     std::mt19937& rng = grng[gi];
                     const double T = std::max(1e-3, double(gtemp[gi]));
-                    Decision d = decide(m.game, pd.a, L, [&](int, const float* l, const std::vector<uint8_t>& mk, float& lp) {
+                    Decision d = decide_turn(m.game, pd.a, L, [&](int, const float* l, const std::vector<uint8_t>& mk, float& lp) {
                         double mx = -1e30; for (size_t i = 0; i < mk.size(); i++) if (mk[i]) mx = std::max(mx, double(l[i]));
                         std::vector<double> w(mk.size(), 0.0); double z = 0;
                         for (size_t i = 0; i < mk.size(); i++) if (mk[i]) { w[i] = std::exp((double(l[i]) - mx) / T); z += w[i]; }
                         double u = std::uniform_real_distribution<double>(0, z)(rng), c = 0; int pick = -1;
                         for (size_t i = 0; i < mk.size(); i++) if (mk[i]) { pick = int(i); c += w[i]; if (u <= c) break; }
                         lp = 0; return pick;
-                    }, pd.plan4, pd.own_l, &pd.tg);
+                    }, pd.plan4, pd.own_l, &pd.tg, &m.memories.at(pd.a), pd.msg_only);
                     // labels: every head either decode visited (the old teacher's smoothed distribution)
                     for (auto& c : d.actions) m.act(pd.a, c);
                     for (auto* recs : {&d.records, &dt.records})
@@ -615,7 +617,7 @@ int main(int argc, char** argv) {
                         const float* GL = (mine ? eio.new_gate(e) : eio.old_gate(e)) + head_offset(P_SENTINEL, HS_MODE);
                         if (GL[1] > GL[0]) { ev[e].act(pd.a, pd.gb); gs[e].pos++; continue; }
                     }
-                    Decision d = decide(ev[e].game, pd.a, mine ? eio.new_lg(e) : eio.old_lg(e), greedy(), pd.plan4, pd.own_l, &pd.tg);
+                    Decision d = decide_turn(ev[e].game, pd.a, mine ? eio.new_lg(e) : eio.old_lg(e), greedy(), pd.plan4, pd.own_l, &pd.tg, &ev[e].memories.at(pd.a), pd.msg_only);
                     for (auto& c : d.actions) ev[e].act(pd.a, c);
                     gs[e].pos++;
                 }

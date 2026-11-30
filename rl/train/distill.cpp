@@ -67,7 +67,8 @@ struct Sample {
 // lockstep game state and a waiting unit's inputs (see advance / forward_batch in main)
 struct GameStep { std::vector<int> order; size_t pos = 0; bool in_round = false; int rounds = 0; bool active = true; };
 struct Pend { int a = -1, p = -1; std::vector<float> obs; std::vector<int32_t> q; int8_t plan4[4] = {0, 0, 0, 0}; int own_l = 0; Targets tg;
-             bool gate = false; Candidate gb; };   // gate: a builder that can build an aimed sentinel (sentinel_gate)
+             bool gate = false; Candidate gb;     // gate: a builder that can build an aimed sentinel (sentinel_gate)
+             bool msg_only = false; };            // only the builder's intention this turn (no other choice)
 // the sentinel gate as a head of the student's builder network: buffers / logs index
 // it after the real heads; its logits sit after the builder heads (student.hpp ST_GATE)
 static constexpr int GATE_H = NUM_HEAD_IDS, NHEADS = NUM_HEAD_IDS + 1;
@@ -232,9 +233,10 @@ int main(int argc, char** argv) {
                 plan4_from_obs(pd.obs.data(), pd.plan4);
                 pd.own_l = m.memories.at(a).own_count(fe::LAUNCHER);
                 targets_from_memory(m.memories.at(a), pd.tg);
-                if (!has_choice(m.game, a, pd.plan4, pd.own_l, &pd.tg)) { gs.pos++; continue; }
-                pd.a = a; pd.p = p;
-                pd.gate = p == P_BUILDER && sentinel_gate(m.game, a, pd.plan4, pd.own_l, &pd.tg, pd.gb);
+                const bool choice = has_choice(m.game, a, pd.plan4, pd.own_l, &pd.tg);
+                if (!needs_forward(m.game, a, choice)) { gs.pos++; continue; }
+                pd.a = a; pd.p = p; pd.msg_only = !choice;
+                pd.gate = choice && p == P_BUILDER && sentinel_gate(m.game, a, pd.plan4, pd.own_l, &pd.tg, pd.gb);
                 const std::vector<int16_t> raw = to_i16(pd.obs);
                 pd.q.resize(raw.size()); quantize_actor(raw.data(), pd.q.data());
                 return true;
@@ -348,8 +350,8 @@ int main(int argc, char** argv) {
                         if (place) { m.act(pd.a, pd.gb); nsamp_g[gi]++; gs[gi].pos++; continue; }
                     }
                     // agreement: greedy decode with each model on this exact state
-                    Decision dt = decide(m.game, pd.a, tl, greedy(), pd.plan4, pd.own_l, &pd.tg);
-                    Decision ds = decide(m.game, pd.a, sl, greedy(), pd.plan4, pd.own_l, &pd.tg);
+                    Decision dt = decide_turn(m.game, pd.a, tl, greedy(), pd.plan4, pd.own_l, &pd.tg, nullptr, pd.msg_only);
+                    Decision ds = decide_turn(m.game, pd.a, sl, greedy(), pd.plan4, pd.own_l, &pd.tg, nullptr, pd.msg_only);
                     gcomp[gi]++;
                     bool same = dt.actions.size() == ds.actions.size();
                     for (size_t j = 0; same && j < dt.actions.size(); j++) {
@@ -365,14 +367,14 @@ int main(int argc, char** argv) {
                     const float* L = teacher_plays ? tl : sl;
                     std::mt19937& rng = grng[gi];
                     const double T = std::max(1e-3, double(gtemp[gi]));
-                    Decision d = decide(m.game, pd.a, L, [&](int, const float* l, const std::vector<uint8_t>& mk, float& lp) {
+                    Decision d = decide_turn(m.game, pd.a, L, [&](int, const float* l, const std::vector<uint8_t>& mk, float& lp) {
                         double mx = -1e30; for (size_t i = 0; i < mk.size(); i++) if (mk[i]) mx = std::max(mx, double(l[i]));
                         std::vector<double> w(mk.size(), 0.0); double z = 0;
                         for (size_t i = 0; i < mk.size(); i++) if (mk[i]) { w[i] = std::exp((double(l[i]) - mx) / T); z += w[i]; }
                         double u = std::uniform_real_distribution<double>(0, z)(rng), c = 0; int pick = -1;
                         for (size_t i = 0; i < mk.size(); i++) if (mk[i]) { pick = int(i); c += w[i]; if (u <= c) break; }
                         lp = 0; return pick;
-                    }, pd.plan4, pd.own_l, &pd.tg);
+                    }, pd.plan4, pd.own_l, &pd.tg, &m.memories.at(pd.a), pd.msg_only);
                     for (auto& hr : d.records) smp.heads.push_back({hr.head, hr.mask});
                     for (auto& hr : dt.records) smp.heads.push_back({hr.head, hr.mask});   // the teacher's heads too
                     for (auto& c : d.actions) m.act(pd.a, c);
@@ -519,7 +521,7 @@ int main(int argc, char** argv) {
                         const float* GL = stu ? SL[e].data() + policy_logit_count(P_BUILDER) : TG[e].data();
                         if (GL[1] > GL[0]) { ev[e].act(pd.a, pd.gb); gs[e].pos++; continue; }
                     }
-                    Decision d = decide(ev[e].game, pd.a, stu ? SL[e].data() : TL[e].data(), greedy(), pd.plan4, pd.own_l, &pd.tg);
+                    Decision d = decide_turn(ev[e].game, pd.a, stu ? SL[e].data() : TL[e].data(), greedy(), pd.plan4, pd.own_l, &pd.tg, &ev[e].memories.at(pd.a), pd.msg_only);
                     for (auto& c : d.actions) ev[e].act(pd.a, c);
                     gs[e].pos++;
                 }

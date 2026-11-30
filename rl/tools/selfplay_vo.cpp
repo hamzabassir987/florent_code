@@ -101,16 +101,17 @@ int main(int argc, char** argv) {
                 int8_t plan4[4]; plan4_from_obs(obs.data(), plan4);
                 const int own_l = m.memories.at(a).own_count(fe::LAUNCHER);
                 Targets tg; targets_from_memory(m.memories.at(a), tg);
-                if (!has_choice(m.game, a, plan4, own_l, &tg)) continue;
+                const bool choice = has_choice(m.game, a, plan4, own_l, &tg);
+                if (!needs_forward(m.game, a, choice)) continue;
                 std::vector<Candidate> acts;
                 Candidate gb;
-                if (p == P_BUILDER && sentinel_gate(m.game, a, plan4, own_l, &tg, gb)) {
+                if (choice && p == P_BUILDER && sentinel_gate(m.game, a, plan4, own_l, &tg, gb)) {
                     gate++;
                     auto gl = logits(P_SENTINEL, obs);
                     Decision d = decide_gate(gl.data() + head_offset(P_SENTINEL, HS_MODE), sample, gb);
                     if (!d.actions.empty()) { place++; acts = d.actions; }
                 }
-                if (acts.empty()) acts = decide(m.game, a, logits(p, obs).data(), sample, plan4, own_l, &tg).actions;
+                if (acts.empty()) acts = decide_turn(m.game, a, logits(p, obs).data(), sample, plan4, own_l, &tg, &m.memories.at(a), !choice).actions;
                 for (auto& c : acts) {
                     if (c.kind == ActionKind::Build && c.a == fe::HARVESTER && m.game.inb(c.b, c.c)
                         && m.game.env[m.game.idx(c.b, c.c)] == fe::ORE_VO) {

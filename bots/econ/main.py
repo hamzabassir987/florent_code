@@ -87,6 +87,12 @@ except ImportError as _e:
 OFFICIAL_ROUNDS, TRAINED_ROUNDS = 1000, 400
 ROUND_DIV = float(os.environ.get("FLORENT_ROUND_DIV", str(OFFICIAL_ROUNDS / TRAINED_ROUNDS)))   # 2.5
 ROUND_SCALAR = 9                     # actor scalar index of the current round (encoder)
+# Window clock (students trained on 200-round windows, 80 scalars): the round
+# input is held at 0 until round WINDOW_HOLD, then counts 0..WINDOW; the
+# rounds-left input (S_CLOCK) is WINDOW minus it. FLORENT_WINDOW_HOLD overrides.
+WINDOW = 200
+WINDOW_HOLD = int(os.environ.get("FLORENT_WINDOW_HOLD", str(OFFICIAL_ROUNDS - WINDOW)))   # 800
+CLOCK_SCALAR = 50
 _STATUS_SHOWN = False
 ANTI_STUCK = int(os.environ.get("FLORENT_ANTI_STUCK", "2"))   # 0: off
 _OPPOSITE = {1: 5, 5: 1, 3: 7, 7: 3, 2: 6, 6: 2, 4: 8, 8: 4}
@@ -388,22 +394,31 @@ class Player:
             for i, d in enumerate(HEADS.CARD4):
                 if d == back:
                     move[i] = 0
-        if not HEADS.has_choice(api):
-            return True                              # only "wait" is legal: no forward
+        choice = HEADS.has_choice(api)
+        if not HEADS.needs_forward(api, choice):
+            return True                              # only "wait" is legal (and no intention due): no forward
         # no CPU start limit: the forward always runs (a turn that overruns 10 ms is cut
         # by the server, which costs the same as skipping it, and many finish in time)
         scalars = list(scalars)
-        scalars[ROUND_SCALAR] = int(scalars[ROUND_SCALAR] / ROUND_DIV)   # trained on TRAINED_ROUNDS-round games
+        if getattr(self.student, "nsc", 0) > CLOCK_SCALAR:   # window-trained: held at 0, then the last 200 rounds
+            r = scalars[ROUND_SCALAR]
+            wr = 0 if r < WINDOW_HOLD else min(WINDOW, r - WINDOW_HOLD)
+            scalars[ROUND_SCALAR], scalars[CLOCK_SCALAR] = wr, WINDOW - wr
+        else:
+            scalars[ROUND_SCALAR] = int(scalars[ROUND_SCALAR] / ROUND_DIV)   # trained on TRAINED_ROUNDS-round games
         raw = spatial + scalars
         t2 = ct.get_cpu_time_elapsed() if PROF is not None else 0
-        gate = HEADS.sentinel_gate(api) if typ == HEADS.BUILDER else None
+        gate = HEADS.sentinel_gate(api) if typ == HEADS.BUILDER and choice else None
         if gate is not None:
             # sentinel gate: the student's merged head (2 logits after the builder heads);
             # a local float teacher uses its separate gate network (P_SENTINEL)
             lg = self.student.logits(p, raw)
             nb = sum(HEADS.HEAD_SIZE[h] for h in HEADS.POLICY_HEADS[HEADS.P_BUILDER])
+            nb_old = nb - 2 * HEADS.MSG_BITS          # a student from before the intention heads
             if len(lg) >= nb + 2:
                 gl = lg[nb:nb + 2]
+            elif len(lg) == nb_old + 2:
+                gl = lg[nb_old:nb_old + 2]
             elif not isinstance(self.student, StudentPolicy):
                 off = HEADS.head_offset(HEADS.P_SENTINEL, HEADS.HS_MODE)
                 gl = self.student.logits(HEADS.P_SENTINEL, raw)[off:off + 2]
@@ -414,9 +429,11 @@ class Player:
                 HEADS.apply(api, acts[0])
                 self.learned_turns += 1
                 return True
-            actions, _ = HEADS.decide(api, lg)
+            actions, _, msg = HEADS.decide_turn(api, lg)
         else:
-            actions, _ = HEADS.decide(api, lambda: self.student.logits(p, raw))
+            actions, _, msg = HEADS.decide_turn(api, lambda: self.student.logits(p, raw), msg_only=not choice)
+        if msg is not None:                          # the builder's intention: rides on its next position post
+            mem.my_msg = msg
         if PROF is not None:
             t3 = ct.get_cpu_time_elapsed()
             for k, v in (("pre", t0), ("encode", t1 - t0), ("masks", t2 - t1), ("decide+forward", t3 - t2), ("total", t3)):

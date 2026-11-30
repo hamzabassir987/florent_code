@@ -15,7 +15,8 @@ static bool directional(int t) { return t == CONVEYOR || t == SPLITTER || t == G
 
 static const std::vector<int> HEADS[NUM_POLICIES] = {
     {HC_SPAWN, HC_CONVERT},
-    {HB_MODE, HB_MOVE, HB_BTYPE, HB_BTILE, HB_BDIR, HB_ATTACK, HB_HEAL, HB_DESTROY},
+    {HB_MODE, HB_MOVE, HB_BTYPE, HB_BTILE, HB_BDIR, HB_ATTACK, HB_HEAL, HB_DESTROY,
+     HB_MSG0, HB_MSG1, HB_MSG2, HB_MSG3, HB_MSG4, HB_MSG5, HB_MSG6, HB_MSG7, HB_MSG8, HB_MSG9},
     {HG_MODE, HG_FIRE, HG_ROTATE},
     {HS_MODE, HS_FIRE},
     {HL_MODE, HL_BOT, HL_DEST},
@@ -129,6 +130,7 @@ static void builder_opts(const Game& g, int a, BuilderOpts& o, const int8_t* pla
                 const bool planned = plan4 && (type == CONVEYOR || type == SPLITTER);
                 for (int d = 0; d < 8; d++)
                     o.build[t][i][d] = (!planned || plan4[i] == d + 1) &&
+                                       ((type != CONVEYOR && type != SPLITTER) || conveyor_end_ok(g, a, o.tx[i], o.ty[i], d + 1)) &&
                                        (!tg || (type != GUNNER && type != SENTINEL) || aims(g, type, o.tx[i], o.ty[i], d + 1, *tg)) &&
                                        g.can_build(a, type, o.tx[i], o.ty[i], d + 1) == OK;
             } else {
@@ -245,6 +247,63 @@ bool sentinel_gate(const Game& g, int a, const int8_t* plan4, int own_launchers,
         for (int dd = 0; dd < 8; dd++)
             if (o.build[st][i][dd]) { build = {ActionKind::Build, SENTINEL, o.tx[i], o.ty[i], dd + 1}; return true; }
     return false;
+}
+
+bool conveyor_end_ok(const Game& g, int a, int x, int y, int dir) {
+    const int team = g.ents[a].team;
+    auto own = [&](int xx, int yy) -> int {      // our visible building on (xx, yy), else -1
+        if (!g.inb(xx, yy)) return -1;
+        const int b = g.tile_building(a, xx, yy);
+        return b >= 0 && g.ents[b].team == team ? b : -1;
+    };
+    // core end: the faced tile holds our core / conveyor / splitter
+    const int f = own(x + DX[dir], y + DY[dir]);
+    if (f >= 0 && (g.ents[f].type == CORE || g.ents[f].type == CONVEYOR || g.ents[f].type == SPLITTER)) return true;
+    // resource end: a neighbour with free ore or our harvester, or our conveyor / splitter facing (x, y)
+    for (int k = 0; k < 4; k++) {
+        const int d = CARD4[k], nx = x + DX[d], ny = y + DY[d];
+        if (!g.inb(nx, ny)) continue;
+        const int env = g.env[g.idx(nx, ny)];
+        const int bany = g.tile_building(a, nx, ny);
+        if ((env == ORE_TI || env == ORE_VO) && bany < 0) return true;
+        const int b = own(nx, ny);
+        if (b < 0) continue;
+        const int bt = g.ents[b].type;
+        if (bt == HARVESTER) return true;
+        if ((bt == CONVEYOR || bt == SPLITTER) && g.ents[b].dir >= 1 && g.ents[b].dir <= 8 &&
+            nx + DX[g.ents[b].dir] == x && ny + DY[g.ents[b].dir] == y) return true;
+    }
+    return false;
+}
+
+bool msg_turn(int round, int entity_id) { return ((round + entity_id) % MSG_PERIOD + MSG_PERIOD) % MSG_PERIOD == 0; }
+
+Decision decide_msg(const float* builder_logits, const Chooser& choose, uint16_t& msg) {
+    Decision d;
+    msg = 0;
+    for (int b = 0; b < MSG_BITS; b++) {
+        HeadRecord r; r.head = HB_MSG0 + b; r.mask = {1, 1};
+        r.choice = choose(r.head, builder_logits + head_offset(P_BUILDER, r.head), r.mask, r.logp);
+        if (r.choice == 1) msg |= uint16_t(1u << b);
+        d.records.push_back(r);
+    }
+    return d;
+}
+
+bool needs_forward(const Game& g, int a, bool has_choice) {
+    return has_choice || (g.ents[a].type == BUILDER && msg_turn(g.round, g.ents[a].id));
+}
+
+Decision decide_turn(const Game& g, int a, const float* logits, const Chooser& choose, const int8_t* plan4,
+                     int own_launchers, const Targets* tg, ObsMemory* mem, bool msg_only) {
+    Decision d = msg_only ? Decision() : decide(g, a, logits, choose, plan4, own_launchers, tg);
+    if (g.ents[a].type == BUILDER && msg_turn(g.round, g.ents[a].id)) {
+        uint16_t msg = 0;
+        Decision md = decide_msg(logits, choose, msg);
+        if (mem) mem->my_msg = msg;
+        for (auto& r : md.records) d.records.push_back(std::move(r));
+    }
+    return d;
 }
 
 Decision decide_gate(const float* gate_logits, const Chooser& choose, const Candidate& build) {

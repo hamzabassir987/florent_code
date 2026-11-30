@@ -38,10 +38,13 @@ enum HeadId : int {
     HL_MODE,           // 2: wait, launch
     HL_BOT,            // 8: neighbours, row-major over dy, dx in [-1, 1]
     HL_DEST,           // 120: row-major over dy, dx in [-5, 5], centre excluded
+    // builder intention: 10 bits (2 options each), chosen every MSG_PERIOD rounds
+    HB_MSG0, HB_MSG1, HB_MSG2, HB_MSG3, HB_MSG4, HB_MSG5, HB_MSG6, HB_MSG7, HB_MSG8, HB_MSG9,
     NUM_HEAD_IDS
 };
 
-constexpr int HEAD_SIZE[NUM_HEAD_IDS] = {13, 5, 6, 4, 9, 4, 8, 4, 4, 4, 3, 5, 8, 2, 5, 2, 8, 120};
+constexpr int HEAD_SIZE[NUM_HEAD_IDS] = {13, 5, 6, 4, 9, 4, 8, 4, 4, 4, 3, 5, 8, 2, 5, 2, 8, 120,
+                                         2, 2, 2, 2, 2, 2, 2, 2, 2, 2};
 
 // Policy (model) per acting type, and the heads each policy owns, in logit order.
 enum PolicyId : int { P_CORE = 0, P_BUILDER, P_GUNNER, P_SENTINEL, P_LAUNCHER, NUM_POLICIES };
@@ -115,6 +118,30 @@ bool spike_action(const fe::Game& g, int actor, Candidate& out, bool first_turn 
 // the builder decodes normally (its heads never offer a sentinel). Same in heads.py.
 bool sentinel_gate(const fe::Game& g, int actor, const int8_t* plan4, int own_launchers, const Targets* tg, Candidate& build);
 Decision decide_gate(const float* gate_logits, const Chooser& choose, const Candidate& build);
+
+// Builder intention (docs/team-memory.md): on its turns where (round + entity
+// id) % MSG_PERIOD == 0 a builder chooses 10 bits (heads HB_MSG0..9, one
+// 2-option head per bit) from its builder logit row; they ride on its position
+// posts and are shown to teammates (actor input C_MSG). Same in heads.py.
+bool msg_turn(int round, int entity_id);
+Decision decide_msg(const float* builder_logits, const Chooser& choose, uint16_t& msg);
+}  // namespace florent_rl
+namespace fe { struct ObsMemory; }
+namespace florent_rl {
+// One turn of a learned unit: decide() (skipped when msg_only: the builder has no
+// other choice, only its intention), then on a builder's intention turn the 10
+// intention bits from the same logit row (records appended; mem->my_msg set when
+// mem != nullptr). A unit needs a forward when has_choice() or it is a builder on
+// its intention turn (needs_forward). Same in heads.py (decide_turn).
+bool needs_forward(const fe::Game& g, int actor, bool has_choice);
+Decision decide_turn(const fe::Game& g, int actor, const float* logits, const Chooser& choose, const int8_t* plan4,
+                     int own_launchers, const Targets* tg, fe::ObsMemory* mem, bool msg_only = false);
+
+// Conveyors / splitters grow only from the ends of a line: a tile may take one
+// only if the tile it faces holds our core / conveyor / splitter (core end), or
+// a neighbour holds ore with no building or our harvester, or our conveyor /
+// splitter facing this tile (resource end). As seen by unit a. Same in heads.py.
+bool conveyor_end_ok(const fe::Game& g, int a, int x, int y, int dir);
 
 // Decode one turn. `logits` is this unit's policy logit row (policy_logit_count).
 // Pit maps (pit at most 2 wide, a thrown builder survives): a builder next to

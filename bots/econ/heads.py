@@ -10,11 +10,13 @@ import math
 # head ids and sizes (checkpoint ABI, same order as the C++ enum)
 (HC_SPAWN, HC_CONVERT, HB_MODE, HB_MOVE, HB_BTYPE, HB_BTILE, HB_BDIR, HB_ATTACK, HB_HEAL,
  HB_DESTROY, HG_MODE, HG_FIRE, HG_ROTATE, HS_MODE, HS_FIRE, HL_MODE, HL_BOT, HL_DEST) = range(18)
-HEAD_SIZE = [13, 5, 6, 4, 9, 4, 8, 4, 4, 4, 3, 5, 8, 2, 5, 2, 8, 120]
+HB_MSG0 = 18                      # builder intention: 10 two-option heads HB_MSG0..HB_MSG0+9
+MSG_BITS, MSG_PERIOD = 10, 5
+HEAD_SIZE = [13, 5, 6, 4, 9, 4, 8, 4, 4, 4, 3, 5, 8, 2, 5, 2, 8, 120] + [2] * MSG_BITS
 P_CORE, P_BUILDER, P_GUNNER, P_SENTINEL, P_LAUNCHER = range(5)
 POLICY_HEADS = [
     [HC_SPAWN, HC_CONVERT],
-    [HB_MODE, HB_MOVE, HB_BTYPE, HB_BTILE, HB_BDIR, HB_ATTACK, HB_HEAL, HB_DESTROY],
+    [HB_MODE, HB_MOVE, HB_BTYPE, HB_BTILE, HB_BDIR, HB_ATTACK, HB_HEAL, HB_DESTROY] + [HB_MSG0 + b for b in range(MSG_BITS)],
     [HG_MODE, HG_FIRE, HG_ROTATE],
     [HS_MODE, HS_FIRE],
     [HL_MODE, HL_BOT, HL_DEST],
@@ -59,6 +61,7 @@ class Api:
             if dd in DXY:
                 self.D[DXY.index(dd)] = d
         self.T = {i: getattr(EntityType, n) for i, n in enumerate(TYPE_NAMES)}
+        self.Dinv = {v: k for k, v in self.D.items()}
         self.Tinv = {v: k for k, v in self.T.items()}
 
         self.cache = {}
@@ -161,6 +164,8 @@ def _builder_opts(api):
                 planned = api.plan4 is not None and typ in (CONVEYOR, SPLITTER)
                 for d in range(8):
                     if planned and api.plan4[i] != d + 1:
+                        continue
+                    if typ in (CONVEYOR, SPLITTER) and not conveyor_end_ok(api, x, y, d + 1):
                         continue
                     if api.targets is not None and typ in (GUNNER, SENTINEL) and not _aims(api, typ, x, y, d + 1):
                         continue
@@ -335,6 +340,90 @@ def sentinel_gate(api):
             if build[st][i][dd]:
                 return ("build", SENTINEL, x, y, dd + 1)
     return None
+
+
+def conveyor_end_ok(api, x, y, d):
+    """A conveyor / splitter on (x, y) facing Dir d grows a line from one of its
+    ends: the faced tile holds our core / conveyor / splitter, or a neighbour holds
+    ore with no building or our harvester, or our conveyor / splitter facing (x, y).
+    As conveyor_end_ok in C++."""
+    from fcode import Environment
+    ct = api.ct
+    me = ct.get_team()
+
+    def bld(xx, yy):
+        if not api.inb(xx, yy):
+            return None
+        return _safe(lambda: ct.get_tile_building_id(api.P(xx, yy)))
+
+    def own(xx, yy):
+        b = bld(xx, yy)
+        return b if b is not None and ct.get_team(b) == me else None
+
+    dx, dy = DXY[d]
+    f = own(x + dx, y + dy)
+    if f is not None and api.Tinv[ct.get_entity_type(f)] in (CORE, CONVEYOR, SPLITTER):
+        return True
+    for k in CARD4:
+        nx, ny = x + DXY[k][0], y + DXY[k][1]
+        if not api.inb(nx, ny):
+            continue
+        env = _safe(lambda: ct.get_tile_env(api.P(nx, ny)))
+        if env in (Environment.ORE_TITANIUM, Environment.ORE_VOLTIUM) and bld(nx, ny) is None:
+            return True
+        b = own(nx, ny)
+        if b is None:
+            continue
+        bt = api.Tinv[ct.get_entity_type(b)]
+        if bt == HARVESTER:
+            return True
+        if bt in (CONVEYOR, SPLITTER):
+            bd = api.Dinv.get(_safe(lambda: ct.get_direction(b)), 0)
+            if 1 <= bd <= 8 and nx + DXY[bd][0] == x and ny + DXY[bd][1] == y:
+                return True
+    return False
+
+
+def msg_turn(rnd, entity_id):
+    """A builder chooses its intention on rounds where (round + id) % MSG_PERIOD == 0 (as msg_turn in C++)."""
+    return (rnd + entity_id) % MSG_PERIOD == 0
+
+
+def decide_msg(builder_logits, choose=None):
+    """10 intention bits from the builder logit row: (msg, records). As decide_msg in C++."""
+    choose = choose or (lambda head, l, m: argmax_choice(l, m))
+    msg, records = 0, []
+    for b in range(MSG_BITS):
+        h = HB_MSG0 + b
+        off = head_offset(P_BUILDER, h)
+        c, lp = choose(h, list(builder_logits[off:off + 2]), [1, 1])
+        records.append((h, [1, 1], c, lp))
+        if c == 1:
+            msg |= 1 << b
+    return msg, records
+
+
+def needs_forward(api, has_choice):
+    """A learned unit needs a forward when it has a choice, or it is a builder on its
+    intention turn (as needs_forward in C++)."""
+    if has_choice:
+        return True
+    return _type(api) == BUILDER and msg_turn(api.ct.get_current_round(), api.ct.get_id())
+
+
+def decide_turn(api, logits, msg_only=False, choose=None):
+    """decide() (skipped when msg_only), then on a builder's intention turn the 10
+    intention bits from the same logit row: (actions, records, msg or None).
+    As decide_turn in C++."""
+    if callable(logits):
+        logits = logits()
+    actions, records = ([], []) if msg_only else decide(api, logits, choose)
+    msg = None
+    if (_type(api) == BUILDER and msg_turn(api.ct.get_current_round(), api.ct.get_id())
+            and len(logits) >= policy_logit_count(P_BUILDER)):   # (a student from before the intention heads has none)
+        msg, mrec = decide_msg(logits, choose)
+        records = records + mrec
+    return actions, records, msg
 
 
 def decide_gate(gate_logits, build, choose=None):
