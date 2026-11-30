@@ -177,7 +177,7 @@ int main(int argc, char** argv) {
     FusedAdam opt(net->parameters(), env_float("LR", 1e-3f));
 
     const std::string KNOB_PATH = std::getenv("ENTROPY_FILE") ? std::getenv("ENTROPY_FILE") : "entropy_file";
-    Knobs K{}; K.lr = 0; K.epochs = 1;
+    Knobs K{}; K.actor_lr = 0;K.critic_lr = 0; K.epochs = 1;
     read_entropy_file(KNOB_PATH, K);
     std::mt19937 master(99);
     std::vector<Match> games(G);

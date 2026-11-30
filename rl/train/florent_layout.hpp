@@ -8,7 +8,7 @@
 namespace florent_rl {
 constexpr int ACTOR_INPUT = fe::ACTOR_SPATIAL + fe::ACTOR_SCALARS;
 constexpr int CRITIC_INPUT = fe::CRITIC_SPATIAL + fe::CRITIC_SCALARS;
-constexpr float GAMMA = 0.9992f;
+constexpr float GAMMA = 0.9985f;
 constexpr float LAMBDA = 0.95f;
 constexpr float CLIP_EPS = 0.16f;
 constexpr float END_REWARD = 1.0f;

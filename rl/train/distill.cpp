@@ -179,7 +179,7 @@ int main(int argc, char** argv) {
     torch::optim::Adam opt(st->parameters(), torch::optim::AdamOptions(env_float("LR", 3e-3f)));
     // game_rounds / ore_radius from the same entropy file as neural_train (re-read every iteration)
     const std::string KNOB_PATH = std::getenv("ENTROPY_FILE") ? std::getenv("ENTROPY_FILE") : "entropy_file";
-    Knobs K{}; K.lr = 0; K.epochs = 1;
+    Knobs K{}; K.actor_lr = 0;K.critic_lr = 0; K.epochs = 1;
     read_entropy_file(KNOB_PATH, K);
     std::mt19937 master(99);
     std::vector<Match> games(G);

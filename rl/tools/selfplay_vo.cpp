@@ -38,7 +38,7 @@ int main(int argc, char** argv) {
     torch::NoGradGuard ng;
     const int N = std::atoi(argv[2]);
     std::vector<std::string> maps(argv + 3, argv + argc);
-    Knobs K{}; K.lr = 0; K.epochs = 1;
+    Knobs K{}; K.actor_lr = 0;K.critic_lr = 0; K.epochs = 1;
     read_entropy_file(std::getenv("ENTROPY_FILE") ? std::getenv("ENTROPY_FILE") : "entropy_file", K);
     if (const char* r = std::getenv("ROUNDS")) K.game_rounds = std::atoi(r);
     if (K.game_rounds <= 0) K.game_rounds = 400;

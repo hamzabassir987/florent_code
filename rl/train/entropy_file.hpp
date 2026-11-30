@@ -45,7 +45,8 @@ inline const char* HEAD_NAMES[NUM_HEAD_IDS] = {
 
 struct Knobs {
     float head_entropy[NUM_HEAD_IDS];
-    double lr;
+    double actor_lr;
+    double critic_lr;
     int epochs;
     int game_rounds = 1000;
     int ore_radius = -1;       // max: each game draws a radius in ore_radius_min..ore_radius
@@ -95,7 +96,8 @@ inline bool read_entropy_file(const std::string& path, Knobs& k) {
     if (!f) return false;
     std::string line, pending;
     auto set = [&](const std::string& key, double v) {
-        if (key == "lr") { k.lr = v; return; }
+        if (key == "actor_lr") { k.actor_lr = v; return; }
+        if (key == "critic_lr") { k.critic_lr = v; return; }
         if (key == "epochs") { k.epochs = std::clamp(int(v), 1, 8); return; }
         if (key == "game_rounds") { k.game_rounds = std::clamp(int(v), 1, 1000); return; }
         if (key == "ore_radius") { k.ore_radius = int(v); return; }

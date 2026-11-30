@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
               << WINS << " wins per batch, live sampled at T " << TEMP << ", opponent greedy, record share " << RECORD_P << std::endl;
 
     const std::string KNOB_PATH = std::getenv("ENTROPY_FILE") ? std::getenv("ENTROPY_FILE") : "entropy_file";
-    Knobs K{}; K.lr = 0; K.epochs = 1;
+    Knobs K{}; K.actor_lr = 0;K.critic_lr = 0; K.epochs = 1;
     read_entropy_file(KNOB_PATH, K);
     std::mt19937 master(4242);
     long game_counter = 0;

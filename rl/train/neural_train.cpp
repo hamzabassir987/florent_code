@@ -1631,7 +1631,7 @@ int main(int argc, char** argv) {
     const std::string out = argv[2];
     Setup S;
     S.maps.assign(argv + 3, argv + argc);
-    const int G = env_int("GAMES", 200), R = env_int("ROUNDS", 150);
+    const int G = env_int("GAMES", 250), R = env_int("ROUNDS", 100);
     const int N_MINI = env_int("N_MINI", 10);      // minibatches per pass (reference pipeline: 15)
     // Full-batch learner: do not split PPO minibatches into MICRO chunks.
     MICRO = env_int("MICRO", 65536);  // default: no split (the fused trunk keeps no activations, so memory allows it)
@@ -1657,7 +1657,8 @@ int main(int argc, char** argv) {
 
     const std::string KNOB_PATH = std::getenv("ENTROPY_FILE") ? std::getenv("ENTROPY_FILE") : "entropy_file";
     Knobs K;
-    K.lr = INITIAL_LR; K.epochs = 1;
+    K.actor_lr = INITIAL_LR;
+    K.critic_lr = INITIAL_LR; K.epochs = 1;
     for (auto& e : K.head_entropy) e = 0.008f;
     if (!read_entropy_file(KNOB_PATH, K)) std::cout << "train: no " << KNOB_PATH << ", defaults" << std::endl;
     S.K = &K;
@@ -1675,13 +1676,13 @@ int main(int argc, char** argv) {
 
     std::vector<torch::Tensor> pol_params, val_params;
     for (auto& kv : net->named_parameters()) (kv.key().rfind("critic", 0) == 0 ? val_params : pol_params).push_back(kv.value());
-    FusedAdam opt_pol(pol_params, K.lr);
-    FusedAdam opt_val(val_params, K.lr);
+    FusedAdam opt_pol(pol_params, K.actor_lr);
+    FusedAdam opt_val(val_params, K.critic_lr);
 
     // logs
     const bool resumed = start_iter > 0;
     std::string ppo_header = "iter,samples,head_records,ended,a_wins,mean_rounds,policy_loss,value_loss,entropy,kl,kl_stop,"
-                             "explained_var,adv_mean,adv_std,adv_min,adv_max,clipped_pct,lr,epochs,game_rounds,ore_radius,rollout_s,update_s";
+                             "explained_var,adv_mean,adv_std,adv_min,adv_max,clipped_pct,actor_lr,critic_lr,epochs,game_rounds,ore_radius,rollout_s,update_s";
     for (int h = 0; h < NUM_HEAD_IDS; h++) ppo_header += std::string(",H_") + HEAD_NAMES[h];
     std::ofstream ppo_log = open_log(run_dir / "ppo_logs.csv", ppo_header, resumed);
     std::ofstream games_log = open_log(run_dir / "games.csv",
@@ -1700,8 +1701,8 @@ int main(int argc, char** argv) {
                   << ", device " << (dev.is_cuda() ? "cuda" : "cpu") << (g_graphs.enabled ? " (rollout cuda graphs)" : "") << ", " << T << " threads\n"
                   << "train: params policy " << np << ", value " << nv << ", value rows kept " << S.value_keep
                   << ", decisions recorded " << S.record_p << "\n"
-                  << "train: lr " << INITIAL_LR << " -> " << FINAL_LR << " over " << iterations << " iterations (an lr line in "
-                  << KNOB_PATH << " overrides), gamma " << GAMMA << ", lambda " << LAMBDA << ", clip " << CLIP_EPS
+                  << "train: lr " << INITIAL_LR << " -> " << FINAL_LR << " over " << iterations << " iterations (actor_lr / critic_lr / lr in "
+                  << KNOB_PATH << " override), gamma " << GAMMA << ", lambda " << LAMBDA << ", clip " << CLIP_EPS
                   << ", adv clip " << ADV_CLIP << ", kl stop " << KL_STOP << "\n"
                   << "train: logs in " << run_dir.string() << " (ppo_logs, games, grad_norms, refusal_logs, winrate_logs .csv)" << std::endl;
         if (start_iter > 0) std::cout << "train: continuing from iteration " << start_iter << std::endl;
@@ -1715,9 +1716,12 @@ int main(int argc, char** argv) {
     for (int it = start_iter + 1; it <= iterations; it++) {
         const auto t_start = std::chrono::steady_clock::now();
         const double progress = double(it) / std::max(1, iterations);
-        K.lr = INITIAL_LR + (FINAL_LR - INITIAL_LR) * progress;
+        const double sched_lr = INITIAL_LR + (FINAL_LR - INITIAL_LR) * progress;
+        K.actor_lr = sched_lr;
+        K.critic_lr = sched_lr;
         read_entropy_file(KNOB_PATH, K);
-        for (auto* o : {&opt_pol, &opt_val}) o->set_lr(K.lr);
+        opt_pol.set_lr(K.actor_lr);
+        opt_val.set_lr(K.critic_lr);
         for (auto& s : slots) if (s.started) s.m.game.max_turns = s.m.win_start + K.game_rounds;   // running games too
         const int EPOCHS = K.epochs;
 
@@ -2137,8 +2141,8 @@ int main(int argc, char** argv) {
         if (!gate_batch.empty()) {
             static std::unique_ptr<FusedAdam> gopt;
             auto gate_params = net->actors[P_SENTINEL]->parameters();
-            if (!gopt) gopt = std::make_unique<FusedAdam>(gate_params, K.lr);
-            gopt->set_lr(K.lr);
+            if (!gopt) gopt = std::make_unique<FusedAdam>(gate_params, K.actor_lr);
+            gopt->set_lr(K.actor_lr);
             const long n = long(gate_batch.size());
             std::vector<long> ch(n); std::vector<float> olp(n), adv(n);
             for (long i = 0; i < n; i++) {
@@ -2213,8 +2217,8 @@ int main(int argc, char** argv) {
                             + double(kept.size()) * (fe::CRITIC_SPATIAL + 4 * fe::CRITIC_SCALARS) / 1e9;
 
         std::ostringstream o;
-        o << "---- iter " << it << "   lr " << K.lr << "   epochs " << EPOCHS << "   game_rounds " << K.game_rounds
-          << "   ore_radius " << K.ore_radius << "\n";
+        o << "---- iter " << it << "   actor_lr " << K.actor_lr << "   critic_lr " << K.critic_lr
+          << "   epochs " << EPOCHS << "   game_rounds " << K.game_rounds << "   ore_radius " << K.ore_radius << "\n";
         o << "  " << lfmt::label("rollout") << G << " games x " << (K.full_games ? std::string("full games (") + std::to_string(K.game_rounds) + " rounds max)" : std::to_string(R) + " rounds") << "   " << decisions << " decisions, "
           << samples.size() << " recorded (" << recs << " head records)"
           << (g_store.skipped ? "   STORE FULL: " + std::to_string(g_store.skipped) + " not recorded (lower RECORD_P or set STORE_GB)" : std::string())
@@ -2279,10 +2283,10 @@ int main(int argc, char** argv) {
           << ", value " << t_val << ")\n" << std::defaultfloat;
         std::cout << o.str() << std::flush;
 
-        ppo_log << it << "," << samples.size() << "," << recs << "," << ended.size() << "," << ended_a << "," << mean_rounds
+ppo_log << it << "," << samples.size() << "," << recs << "," << ended.size() << "," << ended_a << "," << mean_rounds
                 << "," << pl_mean << "," << vl_mean << "," << ent_mean << "," << kl_mean << "," << int(kl_stop) << "," << ev
                 << "," << adv_mean << "," << adv_std << "," << adv_min << "," << adv_max << "," << 100.0 * clipped / clip_total
-                << "," << K.lr << "," << EPOCHS << "," << K.game_rounds << "," << K.ore_radius << "," << s_roll << "," << s_upd;
+                << "," << K.actor_lr << "," << K.critic_lr << "," << EPOCHS << "," << K.game_rounds << "," << K.ore_radius << "," << s_roll << "," << s_upd;
         for (int h = 0; h < NUM_HEAD_IDS; h++) { ppo_log << ","; if (head_n[h]) ppo_log << head_ent[h] / head_n[h]; }
         ppo_log << std::endl;
         for (auto& e : ended)
