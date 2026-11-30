@@ -15,6 +15,8 @@ int main(int argc, char** argv) {
     florent_rl::MapGenParams P;
     if (argc > 3) P.core_gap = std::atoi(argv[3]);
     if (argc > 4) P.pit_share = float(std::atof(argv[4]));
+    if (std::getenv("MAZE")) P.maze_share = float(std::atof(std::getenv("MAZE")));
+    if (std::getenv("SQUEEZE")) P.squeeze_share = float(std::atof(std::getenv("SQUEEZE")));
     std::mt19937_64 rng(argc > 5 ? std::strtoull(argv[5], nullptr, 10) : 1);
     int bad = 0;
     for (int i = 0; i < std::atoi(argv[2]); i++) {

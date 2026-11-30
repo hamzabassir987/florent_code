@@ -401,7 +401,7 @@ static void start_game(Slot& s, const Setup& S) {
     const bool gen = !s.real_maps_only && S.K->map_gen > 0.f && std::uniform_real_distribution<float>(0.f, 1.f)(s.rng) < S.K->map_gen;
     if (gen) {
         // a generated map (rl/sim/map_gen.hpp): core distance and pits under the entropy file's control
-        MapGenParams P; P.core_gap = S.K->core_distance; P.core_gap_min = S.K->core_distance_min; P.pit_share = S.K->pit_share;
+        MapGenParams P; P.core_gap = S.K->core_distance; P.core_gap_min = S.K->core_distance_min; P.pit_share = S.K->pit_share; P.maze_share = S.K->maze_share; P.squeeze_share = S.K->squeeze_share;
         MapGenInfo info;
         const std::string bytes = generate_map(P, s.rng, &info);
         s.map_path = "(generated)";

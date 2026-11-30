@@ -13,10 +13,10 @@ import sys
 from array import array
 
 PATCH, HALF = 17, 8
-# The encoder's layout (bots/econ/encoder.py): 75 channels, 80 scalars (v2). A
+# The encoder's layout (bots/econ/encoder.py): 76 channels, 80 scalars (v2). A
 # student trained on an older layout (61 / 62 channels, 50 scalars) gets the
 # first actor_ch channels and the first `scalars` scalars (both appended last).
-ACTOR_CH, ENC_SCALARS = 75, 80
+ACTOR_CH, ENC_SCALARS = 76, 80
 LEGACY_SCALARS = 50
 COSTS = 40
 BITS = 32
@@ -67,7 +67,7 @@ G0 = GEOS[0]
 WIN, S = G0.win, G0.s
 # encoder channel layout (bots/econ/encoder.py)
 C_STALE, C_VISIT, C_ATTR_STALE, C_HP, C_RAY, C_PATH, C_HIT = 29, 30, 31, 42, 48, 59, 60
-C_ROUTE, C_NEED, C_ECORE = 62, 63, 64
+C_ROUTE, C_NEED, C_ECORE, C_WALK = 62, 63, 64, 75
 S_CLOCK, S_NAV, S_ECORE_KNOWN, S_ECON, S_MYMSG = 50, 51, 66, 67, 70
 
 
@@ -104,6 +104,8 @@ def quantize(raw, nsc=ENC_SCALARS):
                 o = v * 4
             elif c == C_ECORE:
                 o = v * 127
+            elif c == C_WALK:
+                o = v * 4
             else:
                 o = 255
             q[base + i] = 0 if o < 0 else (AMAX if o > AMAX else o)

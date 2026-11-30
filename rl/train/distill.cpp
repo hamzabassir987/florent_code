@@ -192,7 +192,7 @@ int main(int argc, char** argv) {
         games[i] = Match();
         // a generated map with probability map_gen (entropy file: map_gen, core_distance, pit_share), as neural_train
         if (K.map_gen > 0.f && std::uniform_real_distribution<float>(0.f, 1.f)(master) < K.map_gen) {
-            MapGenParams P; P.core_gap = K.core_distance; P.core_gap_min = K.core_distance_min; P.pit_share = K.pit_share;
+            MapGenParams P; P.core_gap = K.core_distance; P.core_gap_min = K.core_distance_min; P.pit_share = K.pit_share; P.maze_share = K.maze_share; P.squeeze_share = K.squeeze_share;
             std::mt19937_64 mr(master());
             const std::string bytes = generate_map(P, mr, nullptr);
             if (!games[i].load_bytes(bytes, master())) { std::cerr << "generated map failed to load\n"; std::exit(3); }

@@ -91,3 +91,8 @@ snap_mirror 1
 # phi = (Ti collected by A - by B) / 1000; potential-based (does not change
 # which strategy is best), 0 = off
 ti_shaping 0.5
+
+# walled generated maps: maze_share long turning walls, squeeze_share wall
+# lines with only 1-tile gaps (about a quarter of the generated maps together)
+maze_share 0.15
+squeeze_share 0.10

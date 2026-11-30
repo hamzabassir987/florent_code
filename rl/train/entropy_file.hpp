@@ -55,6 +55,7 @@ struct Knobs {
     int core_distance = -1;    // generated maps: max tiles between the cores; -1 random 7..21
     int core_distance_min = 4; // generated maps: min tiles between the cores
     float pit_share = 0.15f;   // generated maps: share with a pit
+    float maze_share = 0.f, squeeze_share = 0.f;   // generated maps: long turning walls / wall lines with 1-tile gaps
     int eval_every = 50, eval_games = 200;
     bool full_games = false;   // each iteration: fresh games played to the end
     // start-state curriculum (neural_train): a share of new training games
@@ -104,6 +105,8 @@ inline bool read_entropy_file(const std::string& path, Knobs& k) {
         if (key == "map_gen") { k.map_gen = std::clamp(float(v), 0.f, 1.f); return; }
         if (key == "core_distance") { k.core_distance = int(v); return; }
         if (key == "pit_share") { k.pit_share = std::clamp(float(v), 0.f, 1.f); return; }
+        if (key == "maze_share") { k.maze_share = std::clamp(float(v), 0.f, 1.f); return; }
+        if (key == "squeeze_share") { k.squeeze_share = std::clamp(float(v), 0.f, 1.f); return; }
         if (key == "eval_every") { k.eval_every = std::max(0, int(v)); return; }
         if (key == "eval_games") { k.eval_games = std::max(2, int(v)); return; }
         if (key == "full_games") { k.full_games = v != 0; return; }

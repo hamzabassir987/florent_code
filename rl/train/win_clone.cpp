@@ -94,7 +94,7 @@ int main(int argc, char** argv) {
     auto load_game = [&](Match& m, std::mt19937& rng, bool real_only) {
         m = Match();
         if (!real_only && K.map_gen > 0.f && std::uniform_real_distribution<float>(0.f, 1.f)(rng) < K.map_gen) {
-            MapGenParams P; P.core_gap = K.core_distance; P.core_gap_min = K.core_distance_min; P.pit_share = K.pit_share;
+            MapGenParams P; P.core_gap = K.core_distance; P.core_gap_min = K.core_distance_min; P.pit_share = K.pit_share; P.maze_share = K.maze_share; P.squeeze_share = K.squeeze_share;
             std::mt19937_64 mr(rng());
             if (!m.load_bytes(generate_map(P, mr, nullptr), rng())) { std::cerr << "generated map failed\n"; std::exit(3); }
         } else {

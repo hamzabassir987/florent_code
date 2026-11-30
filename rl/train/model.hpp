@@ -43,6 +43,7 @@ inline torch::Tensor actor_channel_scale() {
     s[fe::C_ROUTE] = 1.f / 3.f;                          // route state 1..3
     s[fe::C_NEED] = 1.f / 16.f;                          // conveyors still needed (cap 63)
     s[fe::C_ECORE] = 1.f / 2.f;                          // enemy core 1 candidate / 2 known
+    s[fe::C_WALK] = 1.f / 32.f;                          // walking steps + 1 inside the patch
     return torch::tensor(s).view({1, fe::ACTOR_CH, 1, 1});
 }
 inline torch::Tensor actor_scalar_scale() {

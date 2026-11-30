@@ -16,6 +16,7 @@ struct Map {
     std::vector<uint8_t> env;
     int core[2][2] = {{0, 0}, {0, 0}};
     int pit_axis = -1, pit_at = 0, pit_w = 0;
+    int style = 0;                      // 0 plain, 1 maze (turning walls), 2 squeeze (1-tile gaps)
     uint8_t& at(int x, int y) { return env[size_t(y) * W + x]; }
     uint8_t get(int x, int y) const { return env[size_t(y) * W + x]; }
     bool inb(int x, int y) const { return x >= 0 && y >= 0 && x < W && y < H; }
@@ -157,6 +158,46 @@ bool try_generate(const MapGenParams& P, std::mt19937_64& rng, Map& m) {
             if (rf(rng) < 0.5f) x += ri(rng, 0, 1) * 2 - 1; else y += ri(rng, 0, 1) * 2 - 1;
         }
     }
+    // walled maps: long turning walls (maze) or wall lines with 1-tile gaps (squeeze)
+    const float us = rf(rng);
+    m.style = us < P.maze_share ? 1 : us < P.maze_share + P.squeeze_share ? 2 : 0;
+    auto wall_at = [&](int x, int y) {
+        if (!m.inb(x, y) || m.get(x, y) != EMPTY || m.in_core_zone(x, y, 2)) return false;
+        int mx, my; m.mirror(x, y, mx, my);
+        if (m.get(mx, my) != EMPTY || m.in_core_zone(mx, my, 2)) return false;
+        m.set2(x, y, WALL);
+        return true;
+    };
+    if (m.style == 1) {                                         // 3..7 polylines, 6..18 tiles, turning
+        const int lines = ri(rng, 3, 7);
+        static const int DD[4][2] = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}};
+        for (int l = 0; l < lines; l++) {
+            int x = ri(rng, 0, m.W - 1), y = ri(rng, 0, m.H - 1), d = ri(rng, 0, 3);
+            const int len = ri(rng, 6, 18);
+            for (int k = 0; k < len; k++) {
+                wall_at(x, y);
+                if (rf(rng) < 0.22f) d = (d + (rf(rng) < 0.5f ? 1 : 3)) % 4;   // turn left / right
+                x += DD[d][0]; y += DD[d][1];
+                if (!m.inb(x, y)) break;
+            }
+        }
+    } else if (m.style == 2) {                                  // 1..2 lines across, 1..2 one-tile gaps each
+        const bool vertical = m.sym == 1 || (m.sym == 0 && rf(rng) < 0.5f);   // across the cores' axis
+        const int lines = ri(rng, 1, 2);
+        for (int l = 0; l < lines; l++) {
+            const int len = vertical ? m.H : m.W, span = vertical ? m.W : m.H;
+            const int at = ri(rng, 2, std::max(2, span / 2 - 2));            // its mirror lands on the other half
+            std::vector<int> gaps;
+            const int ng = ri(rng, 1, 2);
+            for (int g = 0; g < ng; g++) gaps.push_back(ri(rng, 1, len - 2));
+            for (int i = 0; i < len; i++) {
+                bool gap = false;
+                for (int gp : gaps) gap |= i == gp;
+                if (gap) continue;
+                if (vertical) wall_at(at, i); else wall_at(i, at);
+            }
+        }
+    }
     // ore: mirrored clusters, off the core footprints
     auto place_ore = [&](uint8_t kind, int target) {
         int placed = 0, g = 0;
@@ -197,7 +238,9 @@ std::string generate_map(const MapGenParams& P, std::mt19937_64& rng, MapGenInfo
         std::ostringstream s;
         s << m.W << "x" << m.H << " sym " << m.sym << " gap " << gap << " walls " << wa << " ti " << ti << " vo " << vo;
         if (m.pit_axis >= 0) s << " pit axis " << m.pit_axis << " at " << m.pit_at << " w " << m.pit_w;
+        if (m.style) s << (m.style == 1 ? " maze" : " squeeze");
         info->W = m.W; info->H = m.H; info->sym = m.sym; info->gap = gap; info->ti = ti; info->vo = vo; info->walls = wa;
+        info->style = m.style;
         info->pit = m.pit_axis >= 0; info->line = s.str();
     }
     return encode(m);

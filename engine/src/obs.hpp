@@ -55,8 +55,9 @@ constexpr int CH_ECORE = 1;          // enemy core: 2 known (seen, reported or d
 constexpr int MSG_BITS = 10;         // a builder's intention (10 bits, chosen every MSG_PERIOD rounds)
 constexpr int MSG_PERIOD = 5;
 constexpr int CH_MSG = MSG_BITS;     // our builders' intentions at their remembered positions (one channel per bit)
+constexpr int CH_WALK = 1;           // builders only: walking steps from the builder to each cell of the patch + 1, inside the patch (0: not reachable there), cap 255
 constexpr int ACTOR_CH = CH_TERRAIN + CH_OWN + CH_ENEMY + CH_OCC + CH_STALE + CH_VISIT + CH_ATTR_STALE + CH_DIR + CH_HP + CH_THREAT + CH_RAY + CH_PATH + CH_HIT + CH_MINE
-                         + CH_ROUTE + CH_NEED + CH_ECORE + CH_MSG;  // 75
+                         + CH_ROUTE + CH_NEED + CH_ECORE + CH_MSG + CH_WALK;  // 76
 constexpr int ACTOR_SPATIAL = ACTOR_CH * PATCH * PATCH;
 // 40 base scalars, then the team's current price of each buildable type
 // (controller get_*_cost(), in ACTOR_COST_TYPES order)
@@ -88,6 +89,7 @@ constexpr int C_ROUTE = C_MINE + CH_MINE;     // 62
 constexpr int C_NEED = C_ROUTE + CH_ROUTE;    // 63
 constexpr int C_ECORE = C_NEED + CH_NEED;     // 64
 constexpr int C_MSG = C_ECORE + CH_ECORE;     // 65..74
+constexpr int C_WALK = C_MSG + CH_MSG;        // 75
 constexpr int LINE_CAP = 4;          // conveyor planner: harvesters per line into the core
 
 // report-bus parameters (experiments: rl/tests/bus_stats.cpp); defaults = deployed

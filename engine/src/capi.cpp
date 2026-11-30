@@ -8,6 +8,7 @@ void fe_free(Game* g) { delete g; }
 int fe_load_map(Game* g, const char* path) { return g->load_map(path) ? 1 : 0; }
 void fe_reset(Game* g, unsigned long long seed) { g->reset(seed); }
 int fe_width(Game* g) { return g->W; }
+int fe_env(Game* g, int x, int y) { return g->inb(x, y) ? g->env[g->idx(x, y)] : -1; }   // terrain code (tests)
 int fe_height(Game* g) { return g->H; }
 int fe_round(Game* g) { return g->round; }
 int fe_winner(Game* g) { return g->winner; }

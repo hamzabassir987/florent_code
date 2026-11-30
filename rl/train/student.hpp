@@ -52,6 +52,7 @@ inline void quantize_actor(const int16_t* raw, int32_t* q) {
             else if (c == C_ROUTE) o = v * 64;                                                      // route state 1..3
             else if (c == C_NEED) o = v * 4;                                                        // conveyors needed 0..63
             else if (c == C_ECORE) o = v * 127;                                                     // enemy core 1 / 2
+            else if (c == C_WALK) o = v * 4;                                                        // walking steps + 1 (patch)
             else o = v ? 255 : 0;                                                                   // one-hot
             q[c * P2 + i] = o < 0 ? 0 : (o > ST_AMAX ? ST_AMAX : o);
         }

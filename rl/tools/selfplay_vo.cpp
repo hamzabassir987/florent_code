@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
         Match m;
         std::string label;
         if (GEN > 0.f && U(rng) < GEN) {
-            MapGenParams P; P.core_gap = K.core_distance; P.core_gap_min = K.core_distance_min; P.pit_share = K.pit_share;
+            MapGenParams P; P.core_gap = K.core_distance; P.core_gap_min = K.core_distance_min; P.pit_share = K.pit_share; P.maze_share = K.maze_share; P.squeeze_share = K.squeeze_share;
             std::mt19937_64 mr(rng());
             m.load_bytes(generate_map(P, mr, nullptr), rng()); label = "generated";
         } else {

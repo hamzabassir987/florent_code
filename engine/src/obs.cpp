@@ -1014,6 +1014,36 @@ void encode_actor(const Game& g, const ObsMemory& m, int actor,
     // launcher, spike, mine, builder bot
     static const int COST_TYPES[10] = {CONVEYOR, SPLITTER, HARVESTER, BARRIER, GUNNER, SENTINEL, LAUNCHER, SPIKE, MINE, BUILDER};
     for (int i = 0; i < 10; i++) scalars[ACTOR_COSTS + i] = g.cost(team, COST_TYPES[i]);
+    // walking steps inside the patch (builders): BFS from the builder over the
+    // patch's walkable cells (as nav_field: unknown terrain walkable), value
+    // steps + 1, 0 = not reachable inside the patch. Same in encoder.py.
+    if (e.type == BUILDER) {
+        static const int NX[4] = {0, 1, 0, -1}, NY[4] = {-1, 0, 1, 0};
+        int dist[PATCH * PATCH], q[PATCH * PATCH], qh = 0, qt = 0;
+        for (int& d : dist) d = -1;
+        auto walk = [&](int x, int y) {
+            if (!g.inb(x, y)) return false;
+            const int t = y * g.W + x;
+            if (m.terrain[t] == T_WALL || m.terrain[t] == T_VOID) return false;
+            if (m.bld_id[t] < 0) return true;
+            const int bt = m.bld_type[t];
+            return bt == CONVEYOR || bt == SPLITTER || bt == MINE;
+        };
+        const int c0 = HALF * PATCH + HALF;
+        dist[c0] = 0; q[qt++] = c0;
+        while (qh < qt) {
+            const int c = q[qh++], px = c % PATCH, py = c / PATCH;
+            for (int k = 0; k < 4; k++) {
+                const int nx = px + NX[k], ny = py + NY[k];
+                if (nx < 0 || ny < 0 || nx >= PATCH || ny >= PATCH) continue;
+                const int nc = ny * PATCH + nx;
+                if (dist[nc] >= 0 || !walk(cx + nx - HALF, cy + ny - HALF)) continue;
+                dist[nc] = dist[c] + 1;
+                q[qt++] = nc;
+            }
+        }
+        for (int c = 0; c < PATCH * PATCH; c++) if (dist[c] >= 0) ch[(size_t)C_WALK * cs + c] = std::min(255, dist[c] + 1);
+    }
     // v2: window clock (set by the trainer / bot), navigation, enemy core, economy, own intention
     scalars[S_CLOCK] = 0;
     for (int k = 0; k < NAV_TARGETS; k++) {

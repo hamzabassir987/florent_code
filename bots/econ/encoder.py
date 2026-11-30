@@ -28,8 +28,9 @@ NEED_CAP = 63
 CH_ECORE = 1  # enemy core: 2 known, 1 candidate
 MSG_BITS, MSG_PERIOD = 10, 5
 CH_MSG = MSG_BITS
+CH_WALK = 1   # builders only: walking steps from the builder to each patch cell + 1 (inside the patch), 0 not reachable
 ACTOR_CH = (CH_TERRAIN + CH_OWN + CH_ENEMY + CH_OCC + CH_STALE + CH_VISIT + CH_ATTR_STALE + CH_DIR + CH_HP + CH_THREAT + CH_RAY + CH_PATH + CH_HIT + CH_MINE
-            + CH_ROUTE + CH_NEED + CH_ECORE + CH_MSG)
+            + CH_ROUTE + CH_NEED + CH_ECORE + CH_MSG + CH_WALK)
 ACTOR_SPATIAL = ACTOR_CH * PATCH * PATCH
 ACTOR_COSTS = 40   # 40..49: current prices (conveyor, splitter, harvester, barrier, gunner,
                    # sentinel, launcher, spike, mine, builder bot)
@@ -58,6 +59,7 @@ C_ROUTE = C_MINE + CH_MINE
 C_NEED = C_ROUTE + CH_ROUTE
 C_ECORE = C_NEED + CH_NEED
 C_MSG = C_ECORE + CH_ECORE
+C_WALK = C_MSG + CH_MSG
 _NXY = ((0, -1), (1, 0), (0, 1), (-1, 0))   # N, E, S, W
 _NDIR = (1, 3, 5, 7)                        # engine Dir codes of N, E, S, W
 
@@ -1057,6 +1059,37 @@ class ObsMemory:
                     for b in range(MSG_BITS):
                         if (m >> b) & 1:
                             ch[(C_MSG + b) * cs + cell] = 1
+        if typ == BUILDER:                       # walking steps inside the patch (as C++)
+            ter = self.terrain
+            dist = [-1] * (PATCH * PATCH)
+            c0 = HALF * PATCH + HALF
+            dist[c0] = 0
+            q = [c0]
+            h = 0
+            base = C_WALK * cs
+            while h < len(q):
+                c = q[h]; h += 1
+                px, py = c % PATCH, c // PATCH
+                d1 = dist[c] + 1
+                for ddx, ddy in _NXY:
+                    nx, ny = px + ddx, py + ddy
+                    if not (0 <= nx < PATCH and 0 <= ny < PATCH):
+                        continue
+                    nc = ny * PATCH + nx
+                    if dist[nc] >= 0:
+                        continue
+                    x, y = ax + nx - HALF, ay + ny - HALF
+                    if not (0 <= x < W and 0 <= y < H):
+                        continue
+                    t = y * W + x
+                    if ter[t] == T_WALL or ter[t] == T_VOID:
+                        continue
+                    if bld_id[t] >= 0 and bld_type[t] not in (CONVEYOR, SPLITTER, MINE):
+                        continue
+                    dist[nc] = d1
+                    q.append(nc)
+            for c in q:
+                ch[base + c] = min(255, dist[c] + 1)
         scalars[S_CLOCK] = 0
         if typ == BUILDER:
             fields = self.nav_fields(ec)
