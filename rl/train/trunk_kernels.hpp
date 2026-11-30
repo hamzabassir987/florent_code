@@ -2,7 +2,7 @@
 #pragma once
 #include <cstdint>
 
-#define TRUNK_IN_CH 62          // fe::ACTOR_CH
+#define TRUNK_IN_CH 75          // fe::ACTOR_CH
 // flat parameter vector length (layout in trunk_kernels.cu): the stem
 // (TRUNK_IN_CH x 32 weights + 32 biases), then 4 blocks of 4800
 #define TRUNK_FLAT (TRUNK_IN_CH * 32 + 32 + 4 * 4800)
@@ -32,8 +32,8 @@ struct RolloutJob {
     const float* ow; const float* ob;     // TRANSPOSED [hidden][L], [L]   (L <= 256, hidden <= 256)
     int L, pad;
 };
-#define ROLLOUT_MAX_FEAT 64
-#define ROLLOUT_MAX_SC 64
+#define ROLLOUT_MAX_FEAT 96
+#define ROLLOUT_MAX_SC 96
 struct RolloutFeat {                 // scalar features: f = float(sc[idx[f]]) * mul[f], clamped to +-clip if clamp[f]
     int n, nsc, hidden, pad;
     float clip;

@@ -18,7 +18,7 @@ n = bad = ref_checked = ref_bad = 0
 times = []
 for line in open(sys.argv[2]):
     v = json.loads(line)
-    q = S.quantize(v["raw"])
+    q = S.quantize(v["raw"], model.nsc)
     t0 = time.perf_counter()
     got = model.logits_int(v["policy"], q)
     times.append((time.perf_counter() - t0) * 1000)

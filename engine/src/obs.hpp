@@ -45,12 +45,28 @@ constexpr int CH_PATH = 1;           // builders only: planned conveyor cell, va
 constexpr int CH_HIT = 1;            // rounds since a unit / building on the tile was seen losing HP, cap HIT_CAP (= never)
 constexpr int HIT_CAP = 10;
 constexpr int CH_MINE = 1;           // known hidden enemy mine (detected by a builder's attack probe, or reported): 1
-constexpr int ACTOR_CH = CH_TERRAIN + CH_OWN + CH_ENEMY + CH_OCC + CH_STALE + CH_VISIT + CH_ATTR_STALE + CH_DIR + CH_HP + CH_THREAT + CH_RAY + CH_PATH + CH_HIT + CH_MINE;  // 62
+// v2 inputs (docs/obs.md):
+constexpr int CH_ROUTE = 1;          // builders only, planned conveyor cells: 1 still to build, 2 our conveyor / splitter there, 3 broken (ours died there)
+constexpr int CH_NEED = 1;           // builders only: conveyors still missing from this planned cell to the core (on an ore source: for its line), cap NEED_CAP
+constexpr int NEED_CAP = 63;
+constexpr int CH_ECORE = 1;          // enemy core: 2 known (seen, reported or deduced), 1 a candidate (mirror of our core under a symmetry still possible)
+constexpr int MSG_BITS = 10;         // a builder's intention (10 bits, chosen every MSG_PERIOD rounds)
+constexpr int MSG_PERIOD = 5;
+constexpr int CH_MSG = MSG_BITS;     // our builders' intentions at their remembered positions (one channel per bit)
+constexpr int ACTOR_CH = CH_TERRAIN + CH_OWN + CH_ENEMY + CH_OCC + CH_STALE + CH_VISIT + CH_ATTR_STALE + CH_DIR + CH_HP + CH_THREAT + CH_RAY + CH_PATH + CH_HIT + CH_MINE
+                         + CH_ROUTE + CH_NEED + CH_ECORE + CH_MSG;  // 75
 constexpr int ACTOR_SPATIAL = ACTOR_CH * PATCH * PATCH;
 // 40 base scalars, then the team's current price of each buildable type
 // (controller get_*_cost(), in ACTOR_COST_TYPES order)
-constexpr int ACTOR_SCALARS = 50;
 constexpr int ACTOR_COSTS = 40;
+// v2 scalars after the 10 prices:
+constexpr int S_CLOCK = 50;          // rounds left in the training window (the encoder writes 0; the trainer / bot set it with the round, scalar 9)
+constexpr int S_NAV = 51;            // 3 targets x (walking distance, cap 254 / 255 none; then 4 flags: a step N / E / S / W gets closer)
+constexpr int NAV_TARGETS = 3;       //   free ore, our core, the enemy core (known, else its candidates)
+constexpr int S_ECORE_KNOWN = S_NAV + 5 * NAV_TARGETS;   // 66: the enemy core is known (1) or only candidates (0)
+constexpr int S_ECON = S_ECORE_KNOWN + 1;                // 67: own harvesters known, of them connected to the core, broken route cells
+constexpr int S_MYMSG = S_ECON + 3;                      // 70: this builder's current intention, one scalar per bit
+constexpr int ACTOR_SCALARS = S_MYMSG + MSG_BITS;        // 80
 
 constexpr int C_TERRAIN = 0;
 constexpr int C_OWN = C_TERRAIN + CH_TERRAIN;
@@ -66,6 +82,10 @@ constexpr int C_RAY = C_THREAT + CH_THREAT;
 constexpr int C_PATH = C_RAY + CH_RAY;
 constexpr int C_HIT = C_PATH + CH_PATH;
 constexpr int C_MINE = C_HIT + CH_HIT;
+constexpr int C_ROUTE = C_MINE + CH_MINE;     // 62
+constexpr int C_NEED = C_ROUTE + CH_ROUTE;    // 63
+constexpr int C_ECORE = C_NEED + CH_NEED;     // 64
+constexpr int C_MSG = C_ECORE + CH_ECORE;     // 65..74
 constexpr int LINE_CAP = 4;          // conveyor planner: harvesters per line into the core
 
 // report-bus parameters (experiments: rl/tests/bus_stats.cpp); defaults = deployed
@@ -112,6 +132,13 @@ struct ObsMemory {
     // is legal on a tile with no visible building only if a hidden enemy mine is
     // there (official can_fire; checked in fcode). Shared on the bus (G_EATK, code 5).
     std::vector<uint8_t> emine;
+    // our conveyor / splitter seen gone (or reported dead) on a tile; cleared when
+    // one of ours is seen there again
+    std::vector<uint8_t> conv_lost;
+    // our builders' intentions at their remembered positions (bus), and this
+    // unit's own current intention (builders)
+    std::vector<uint16_t> bot_msg;
+    uint16_t my_msg = 0;
 
     // ---- team report bus (the 16-slot team store; docs/team-memory.md).
     // Each turn a unit: merge_store (apply the snapshot), update (own vision;
@@ -161,7 +188,16 @@ struct ObsMemory {
     void init(const Game& g, int team_);
     // Conveyor plan from this memory (see plan_paths in obs.cpp): per tile the
     // planned conveyor direction (Dir N/E/S/W), 0 = not on a planned path.
-    void plan_paths(std::vector<int8_t>& plan) const;
+    // src_best (optional): per ore tile with a planned line, the line's first cell (else -1)
+    void plan_paths(std::vector<int8_t>& plan, std::vector<int>* src_best = nullptr) const;
+    // Route inputs (obs.cpp route_info): per tile the route state (CH_ROUTE) and
+    // conveyors still missing (CH_NEED), and the economy scalars.
+    void route_info(std::vector<int8_t>& plan, std::vector<uint8_t>& route, std::vector<uint8_t>& need,
+                    int& harv_known, int& harv_connected, int& broken) const;
+    // Enemy core tiles: 2 known, 1 candidate (CH_ECORE); returns whether one is known.
+    bool enemy_core_tiles(std::vector<uint8_t>& ec) const;
+    // Walking distance to the targets (S_NAV) from every tile; -1 unreachable.
+    void nav_field(int target, const std::vector<uint8_t>& ec, std::vector<int>& dist) const;
     void update(const Game& g, int actor);
     // the core's status inputs (its own turn): HP now, enemy in view
     bool core_alarm_now = false;

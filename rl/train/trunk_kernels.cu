@@ -262,14 +262,14 @@ namespace trunk {
 // shared memory of the fast forward: the same buffers + the channel list
 // (the channel list lives in big2 after the staged stem weights: free until block 0)
 constexpr int FAST_LIST = (STEM_W + CI * C + C + 3) / 4 * 4;
-static_assert(FAST_LIST + 64 + 16 <= BIG, "fast forward: channel list in big2");
+static_assert(FAST_LIST + fast::FLAG_WORDS + fast::LIST_BYTES / 4 <= BIG, "fast forward: channel flags and list in big2");
 constexpr int FAST_SMEM = SMEM_FLOATS * 4;
 static_assert(STEM_W * 4 >= (CI * P0 + 15) / 16 * 16, "packed load zeroes whole 16-byte words below the stem weights");
 __device__ __forceinline__ void fast_sample(const uint8_t* __restrict__ x, const float* __restrict__ F, float* sm,
                                             uint8_t* copy_to, float* out_row, int packed_cnt = -1) {
     float *big1 = sm, *big2 = sm + BIG, *res = sm + 2 * BIG;
     uint32_t* flags = reinterpret_cast<uint32_t*>(big2 + FAST_LIST);
-    uint8_t* list = reinterpret_cast<uint8_t*>(flags + 64);
+    uint8_t* list = reinterpret_cast<uint8_t*>(flags + fast::FLAG_WORDS);
     const int nl = packed_cnt >= 0 ? fast::load_packed(reinterpret_cast<const uint32_t*>(x), packed_cnt, F, big2, res, list, flags, copy_to)
                                    : fast::load_sample(x, F, big2, res, list, flags, copy_to);
     fast::forward_staged(F, big1, big2, res, list, nl);

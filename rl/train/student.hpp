@@ -49,6 +49,9 @@ inline void quantize_actor(const int16_t* raw, int32_t* q) {
             else if (c == C_HIT) o = v * 25;                                                        // 0..10
             else if (c == C_PATH) o = v * 32;                                                       // Dir 1..8
             else if (c >= C_RAY && c < C_RAY + CH_RAY) o = v * 8;                                   // rays 0..32
+            else if (c == C_ROUTE) o = v * 64;                                                      // route state 1..3
+            else if (c == C_NEED) o = v * 4;                                                        // conveyors needed 0..63
+            else if (c == C_ECORE) o = v * 127;                                                     // enemy core 1 / 2
             else o = v ? 255 : 0;                                                                   // one-hot
             q[c * P2 + i] = o < 0 ? 0 : (o > ST_AMAX ? ST_AMAX : o);
         }
@@ -60,13 +63,16 @@ inline void quantize_actor(const int16_t* raw, int32_t* q) {
         if (i <= 5 || (i >= 36 && i <= 39)) o = v ? 255 : 0;          // type one-hot, reach flags
         else if (i == 6) o = v * 255 / 100;                            // HP percent
         else if (i == 7 || i == 8) o = v * 32;                         // cooldowns
-        else if (i == 9) o = v / 4;                                    // round
+        else if (i == 9 || i == S_CLOCK) o = v;                        // window round / rounds left 0..200
         else if (i == 10 || i == 11 || i == 16) o = v / 4;             // our Ti, Vo; enemy Vo
         else if (i == 12 || i == 17) o = v / 2;                        // ammo
         else if (i == 13 || i == 18) o = (v - 100) / 2;                // price scale percent
         else if (i == 14 || i == 19) o = v * 4;                        // unit counts
         else if (i == 15) o = v * 16;                                  // core alarm age 0..15
-        else if (i >= fe::ACTOR_COSTS) o = v / 2;                      // current prices
+        else if (i >= fe::ACTOR_COSTS && i < fe::ACTOR_COSTS + 10) o = v / 2;   // current prices
+        else if (i >= S_NAV && i < S_ECORE_KNOWN) o = (i - S_NAV) % 5 == 0 ? v : (v ? 255 : 0);   // distance 0..255, step flags
+        else if (i == S_ECORE_KNOWN || i >= S_MYMSG) o = v ? 255 : 0;   // flags, intention bits
+        else if (i >= S_ECON && i < S_ECON + 3) o = v * 16;            // harvesters known / connected, broken cells
         qs[i] = o < 0 ? 0 : (o > ST_AMAX ? ST_AMAX : o);              // 20..35 (store words): 0
     }
 }

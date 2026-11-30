@@ -13,6 +13,9 @@ void ObsMemory::init(const Game& g, int team_) {
     size_t n = size_t(W) * H;
     terrain.assign(n, T_UNKNOWN);
     emine.assign(n, 0);
+    conv_lost.assign(n, 0);
+    bot_msg.assign(n, 0);
+    my_msg = 0;
     bld_id.assign(n, -1);
     bld_type.assign(n, -1);
     bld_team.assign(n, -1);
@@ -324,8 +327,10 @@ void ObsMemory::update(const Game& g, int actor) {
             if (!same) {
                 if (old_team == enemy) { const int c = code_of(EATK_TYPES, 5, old_type); if (c >= 0) gone_eatk.push_back({t, c}); }
                 if (old_team == team) { const int c = code_of(MINE_TYPES, 6, old_type); if (c >= 0) gone_mine.push_back({t, c}); }
+                if (old_team == team && (old_type == CONVEYOR || old_type == SPLITTER)) conv_lost[t] = 1;
             }
         }
+        if (bld_id[t] >= 0 && bld_team[t] == team && (bld_type[t] == CONVEYOR || bld_type[t] == SPLITTER)) conv_lost[t] = 0;
     }
     // hidden enemy mines: the attack probe (see emine in obs.hpp); a visible
     // building or our own builder on a tile means no hidden mine is there
@@ -572,9 +577,10 @@ const RayTable& ray_table() { static const RayTable t; return t; }
 // to the core; each cell on the way gets the direction to its next cell (the
 // first path to reach a cell keeps it). An ore tile next to the core needs no
 // conveyor. Unknown tiles, walls, void, ore and other buildings are not paths.
-void ObsMemory::plan_paths(std::vector<int8_t>& plan) const {
+void ObsMemory::plan_paths(std::vector<int8_t>& plan, std::vector<int>* src_best) const {
     const int N = W * H;
     plan.assign(N, 0);
+    if (src_best) src_best->assign(N, -1);
     static const int NX[4] = {0, 1, 0, -1}, NY[4] = {-1, 0, 1, 0};
     static const int8_t NDIR[4] = {1, 3, 5, 7};          // Dir codes of N, E, S, W (a local N below is the tile count)
     thread_local std::vector<int> dist, q, owner, load, path;
@@ -623,6 +629,7 @@ void ObsMemory::plan_paths(std::vector<int8_t>& plan) const {
             if (dist[nt] >= 0 && dist[nt] < bd) { best = nt; bd = dist[nt]; }
         }
         if (best < 0 || bd == 0) continue;
+        if (src_best) (*src_best)[s] = best;
         path.clear();
         int c = best, joined = -1;
         while (dist[c] > 0) {
@@ -643,6 +650,122 @@ void ObsMemory::plan_paths(std::vector<int8_t>& plan) const {
         if (harv && ++load[joined] == LINE_CAP) {
             for (int t = 0; t < N; t++) if (owner[t] == joined) blocked[t] = 1;
             bfs();
+        }
+    }
+}
+
+// Route inputs (identical in bots/econ/encoder.py route_info). On a planned
+// cell: route 1 = still to build, 2 = our conveyor / splitter there, 3 = broken
+// (ours died there); need = conveyors still missing from it to the core along
+// the plan (this cell included). On an ore tile with a planned line: need for
+// its line. Own harvesters known; of them connected (next to the core, or their
+// line has nothing missing); planned cells marked broken.
+void ObsMemory::route_info(std::vector<int8_t>& plan, std::vector<uint8_t>& route, std::vector<uint8_t>& need,
+                           int& harv_known, int& harv_connected, int& broken) const {
+    const int N = W * H;
+    std::vector<int> src;
+    plan_paths(plan, &src);
+    route.assign(N, 0); need.assign(N, 0);
+    harv_known = harv_connected = broken = 0;
+    auto own_conv = [&](int t) { return bld_id[t] >= 0 && bld_team[t] == team && (bld_type[t] == CONVEYOR || bld_type[t] == SPLITTER); };
+    auto next_of = [&](int t) {
+        const int d = plan[t], x = t % W, y = t / W;
+        const int nx = x + (d == 3) - (d == 7), ny = y + (d == 5) - (d == 1);
+        if (nx < 0 || ny < 0 || nx >= W || ny >= H) return -1;
+        return ny * W + nx;
+    };
+    thread_local std::vector<int> miss, chain;
+    miss.assign(N, -1);
+    for (int t0 = 0; t0 < N; t0++) {
+        if (!plan[t0] || miss[t0] >= 0) continue;
+        chain.clear();
+        int c = t0, base = 0;
+        while (c >= 0 && plan[c] && miss[c] < 0 && int(chain.size()) <= N) { chain.push_back(c); c = next_of(c); }
+        if (c >= 0 && plan[c] && miss[c] >= 0) base = miss[c];
+        for (int i = int(chain.size()) - 1; i >= 0; i--) { base += own_conv(chain[i]) ? 0 : 1; miss[chain[i]] = base; }
+    }
+    for (int t = 0; t < N; t++) {
+        if (plan[t]) {
+            route[t] = conv_lost[t] ? 3 : own_conv(t) ? 2 : 1;
+            need[t] = uint8_t(std::min(NEED_CAP, miss[t]));
+            broken += conv_lost[t] ? 1 : 0;
+        }
+        if (src[t] >= 0) need[t] = uint8_t(std::min(NEED_CAP, miss[src[t]]));
+        if (bld_id[t] >= 0 && bld_team[t] == team && bld_type[t] == HARVESTER) {
+            harv_known++;
+            bool conn = src[t] >= 0 && miss[src[t]] == 0;
+            const int x = t % W, y = t / W;
+            static const int NX[4] = {0, 1, 0, -1}, NY[4] = {-1, 0, 1, 0};
+            for (int k = 0; k < 4 && !conn; k++) {
+                const int nx = x + NX[k], ny = y + NY[k];
+                if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+                const int nt = ny * W + nx;
+                conn = bld_id[nt] >= 0 && bld_team[nt] == team && bld_type[nt] == CORE;
+            }
+            harv_connected += conn ? 1 : 0;
+        }
+    }
+}
+
+bool ObsMemory::enemy_core_tiles(std::vector<uint8_t>& ec) const {
+    const int N = W * H;
+    ec.assign(N, 0);
+    bool known = false;
+    for (int t = 0; t < N; t++)
+        if (bld_id[t] >= 0 && bld_type[t] == CORE && bld_team[t] != team) { ec[t] = 2; known = true; }
+    if (known) return true;
+    for (int s = 0; s < 3; s++) {
+        if (!(sym_alive >> s & 1)) continue;
+        for (int t = 0; t < N; t++) {
+            if (!(bld_id[t] >= 0 && bld_type[t] == CORE && bld_team[t] == team)) continue;
+            const int mt = mirror(t, s);
+            if (seen_round[mt] < 0) ec[mt] = 1;
+        }
+    }
+    return false;
+}
+
+// Walking distance (builder moves N E S W) from every tile to the nearest
+// target cell: target 0 a cell next to free ore (ore with no building), 1 next
+// to our core, 2 next to the enemy core (ec: known, else candidates). A cell
+// is walkable unless known wall / void or it holds a building other than a
+// conveyor, splitter or mine; unknown terrain counts as walkable; builders are
+// ignored. Identical in bots/econ/encoder.py (nav_field).
+void ObsMemory::nav_field(int target, const std::vector<uint8_t>& ec, std::vector<int>& dist) const {
+    const int N = W * H;
+    static const int NX[4] = {0, 1, 0, -1}, NY[4] = {-1, 0, 1, 0};
+    auto walk = [&](int t) {
+        if (terrain[t] == T_WALL || terrain[t] == T_VOID) return false;
+        if (bld_id[t] < 0) return true;
+        const int bt = bld_type[t];
+        return bt == CONVEYOR || bt == SPLITTER || bt == MINE;
+    };
+    auto is_target = [&](int o) {
+        if (target == 0) return (terrain[o] == T_ORE_TI || terrain[o] == T_ORE_VO) && bld_id[o] < 0;
+        if (target == 1) return bld_id[o] >= 0 && bld_type[o] == CORE && bld_team[o] == team;
+        return ec[o] > 0;
+    };
+    dist.assign(N, -1);
+    thread_local std::vector<int> q;
+    q.clear();
+    for (int t = 0; t < N; t++) {
+        if (!walk(t)) continue;
+        const int x = t % W, y = t / W;
+        for (int k = 0; k < 4; k++) {
+            const int nx = x + NX[k], ny = y + NY[k];
+            if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+            if (is_target(ny * W + nx)) { dist[t] = 0; q.push_back(t); break; }
+        }
+    }
+    for (size_t h = 0; h < q.size(); h++) {
+        const int t = q[h], x = t % W, y = t / W;
+        for (int k = 0; k < 4; k++) {
+            const int nx = x + NX[k], ny = y + NY[k];
+            if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+            const int nt = ny * W + nx;
+            if (dist[nt] >= 0 || !walk(nt)) continue;
+            dist[nt] = dist[t] + 1;
+            q.push_back(nt);
         }
     }
 }
@@ -810,17 +933,27 @@ void encode_actor(const Game& g, const ObsMemory& m, int actor,
         }
     }
 
-    // planned conveyor paths (builders only)
-    if (e.type == BUILDER) {
-        thread_local std::vector<int8_t> plan;
-        m.plan_paths(plan);
-        for (int dy = -HALF; dy <= HALF; dy++)
-            for (int dx = -HALF; dx <= HALF; dx++) {
-                const int x = cx + dx, y = cy + dy;
-                if (!g.inb(x, y)) continue;
-                ch[(size_t)C_PATH * cs + (dy + HALF) * PATCH + (dx + HALF)] = plan[y * g.W + x];
+    // planned conveyor paths, route state and conveyors still needed (builders
+    // only); economy scalars (every unit)
+    thread_local std::vector<int8_t> plan;
+    thread_local std::vector<uint8_t> route, need, ec;
+    int harv_known = 0, harv_conn = 0, broken = 0;
+    m.route_info(plan, route, need, harv_known, harv_conn, broken);
+    const bool ecore_known = m.enemy_core_tiles(ec);
+    for (int dy = -HALF; dy <= HALF; dy++)
+        for (int dx = -HALF; dx <= HALF; dx++) {
+            const int x = cx + dx, y = cy + dy;
+            if (!g.inb(x, y)) continue;
+            const int t = y * g.W + x, cell = (dy + HALF) * PATCH + (dx + HALF);
+            if (e.type == BUILDER) {
+                ch[(size_t)C_PATH * cs + cell] = plan[t];
+                ch[(size_t)C_ROUTE * cs + cell] = route[t];
+                ch[(size_t)C_NEED * cs + cell] = need[t];
             }
-    }
+            ch[(size_t)C_ECORE * cs + cell] = ec[t];
+            if (m.bot_id[t] >= 0 && m.bot_team[t] == team && m.bot_msg[t])
+                for (int b = 0; b < MSG_BITS; b++) ch[(size_t)(C_MSG + b) * cs + cell] = (m.bot_msg[t] >> b) & 1;
+        }
 
     // scalars
     for (int k = 0; k < 6; k++) scalars[k] = (e.type == k) ? 1 : 0;
@@ -849,6 +982,31 @@ void encode_actor(const Game& g, const ObsMemory& m, int actor,
     // launcher, spike, mine, builder bot
     static const int COST_TYPES[10] = {CONVEYOR, SPLITTER, HARVESTER, BARRIER, GUNNER, SENTINEL, LAUNCHER, SPIKE, MINE, BUILDER};
     for (int i = 0; i < 10; i++) scalars[ACTOR_COSTS + i] = g.cost(team, COST_TYPES[i]);
+    // v2: window clock (set by the trainer / bot), navigation, enemy core, economy, own intention
+    scalars[S_CLOCK] = 0;
+    for (int k = 0; k < NAV_TARGETS; k++) {
+        int d = 255, f[4] = {0, 0, 0, 0};
+        if (e.type == BUILDER) {
+            thread_local std::vector<int> dist;
+            m.nav_field(k, ec, dist);
+            const int a = cy * g.W + cx;
+            if (dist[a] >= 0) {
+                d = std::min(254, dist[a]);
+                static const int NX[4] = {0, 1, 0, -1}, NY[4] = {-1, 0, 1, 0};
+                for (int j = 0; j < 4; j++) {
+                    const int nx = cx + NX[j], ny = cy + NY[j];
+                    if (!g.inb(nx, ny)) continue;
+                    const int nd = dist[ny * g.W + nx];
+                    f[j] = nd >= 0 && nd < dist[a];
+                }
+            }
+        }
+        scalars[S_NAV + 5 * k] = d;
+        for (int j = 0; j < 4; j++) scalars[S_NAV + 5 * k + 1 + j] = f[j];
+    }
+    scalars[S_ECORE_KNOWN] = ecore_known;
+    scalars[S_ECON] = harv_known; scalars[S_ECON + 1] = harv_conn; scalars[S_ECON + 2] = std::min(255, broken);
+    for (int b = 0; b < MSG_BITS; b++) scalars[S_MYMSG + b] = (m.my_msg >> b) & 1;
 }
 
 // ---------------------------------------------------------------- critic

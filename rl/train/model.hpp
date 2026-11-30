@@ -40,6 +40,9 @@ inline torch::Tensor actor_channel_scale() {
     for (int k = 0; k < fe::CH_RAY; k++) s[fe::C_RAY + k] = 1.f / 32.f;
     s[fe::C_PATH] = 1.f / 8.f;                           // planned conveyor direction (Dir 1..8)
     s[fe::C_HIT] = 1.f / fe::HIT_CAP;                    // rounds since seen losing HP (cap 10)
+    s[fe::C_ROUTE] = 1.f / 3.f;                          // route state 1..3
+    s[fe::C_NEED] = 1.f / 16.f;                          // conveyors still needed (cap 63)
+    s[fe::C_ECORE] = 1.f / 2.f;                          // enemy core 1 candidate / 2 known
     return torch::tensor(s).view({1, fe::ACTOR_CH, 1, 1});
 }
 inline torch::Tensor actor_scalar_scale() {
@@ -47,13 +50,21 @@ inline torch::Tensor actor_scalar_scale() {
     for (int i = 0; i <= 5; i++) s[i] = 1.f;            // type one-hot
     s[6] = 1.f / 100.f;                                  // own hp %
     s[7] = s[8] = 1.f / 4.f;                             // cooldowns
-    s[9] = 1.f / 1000.f;                                 // round
+    s[9] = 1.f / 200.f;                                  // round in the training window (0..200)
     s[10] = s[11] = s[12] = 1.f / 1000.f;                // Ti, Vo, ammo
     s[13] = 1.f / 100.f;                                 // scale percent
     s[14] = 1.f / 50.f;                                  // unit count
     s[15] = 1.f / 15.f;                                  // rounds since our core's under-attack alarm (cap 15)
     for (int i = fe::ACTOR_COSTS; i < fe::ACTOR_COSTS + 10; i++) s[i] = 1.f / 50.f;   // current prices
     for (int i = 36; i <= 39; i++) s[i] = 1.f;           // turret/core reach flags
+    s[fe::S_CLOCK] = 1.f / 200.f;                        // window rounds left
+    for (int k = 0; k < fe::NAV_TARGETS; k++) {          // walking distance (255: none), step flags
+        s[fe::S_NAV + 5 * k] = 1.f / 64.f;
+        for (int j = 1; j <= 4; j++) s[fe::S_NAV + 5 * k + j] = 1.f;
+    }
+    s[fe::S_ECORE_KNOWN] = 1.f;
+    for (int i = 0; i < 3; i++) s[fe::S_ECON + i] = 1.f / 8.f;   // harvesters known / connected, broken route cells
+    for (int b = 0; b < fe::MSG_BITS; b++) s[fe::S_MYMSG + b] = 1.f;
     // 15-19 (opponent, always 0), 20-35 (packed store words): ignored
     return torch::tensor(s).view({1, fe::ACTOR_SCALARS});
 }

@@ -116,12 +116,16 @@ __device__ __forceinline__ void forward_staged(const float* __restrict__ F, floa
 // mapped host) to xs, the stem's and block 0's first weights to shared memory,
 // then build the list of channels that are nonzero somewhere in the patch.
 // Optionally the bytes are also written to `copy_to` (device row).
+// channel flags: FLAG_WORDS words (one per input channel, up to 96), the
+// nonzero-channel count in the last; the channel list (bytes) follows them
+constexpr int FLAG_WORDS = 128, FLAG_COUNT = FLAG_WORDS - 1, LIST_BYTES = 96;
+static_assert(CI <= 96 && CI < FLAG_COUNT, "channel flags: up to 96 input channels (3 warp ballots)");
 __device__ __forceinline__ int load_sample(const uint8_t* __restrict__ x, const float* __restrict__ F, float* big2, float* res,
                                            uint8_t* list, uint32_t* flags, uint8_t* copy_to) {
     uint8_t* xs = reinterpret_cast<uint8_t*>(big2);
     float* wpw = res + RES;
     PROF0(20);
-    if (threadIdx.x < 64) flags[threadIdx.x] = 0;
+    if (threadIdx.x < FLAG_WORDS) flags[threadIdx.x] = 0;
     // 16-byte loads when aligned (the rollout's rows are), else 4-byte
     constexpr int NB = CI * P0;
     if ((reinterpret_cast<uintptr_t>(x) & 15) == 0) {
@@ -148,16 +152,19 @@ __device__ __forceinline__ int load_sample(const uint8_t* __restrict__ x, const 
     }
     __syncthreads();
     if (warp == 0) {                                 // compact, in channel order
-        const bool f0 = flags[lane] != 0, f1 = lane + 32 < CI && flags[lane + 32] != 0;
-        const uint32_t m0 = __ballot_sync(0xffffffffu, f0), m1 = __ballot_sync(0xffffffffu, f1);
+        const bool f0 = flags[lane] != 0, f1 = lane + 32 < CI && flags[lane + 32] != 0,
+                   f2 = lane + 64 < CI && flags[lane + 64] != 0;
+        const uint32_t m0 = __ballot_sync(0xffffffffu, f0), m1 = __ballot_sync(0xffffffffu, f1),
+                       m2 = __ballot_sync(0xffffffffu, f2);
         const uint32_t below = (1u << lane) - 1u;
         if (f0) list[__popc(m0 & below)] = uint8_t(lane);
         if (f1) list[__popc(m0) + __popc(m1 & below)] = uint8_t(lane + 32);
-        if (lane == 0) flags[63] = __popc(m0) + __popc(m1);
+        if (f2) list[__popc(m0) + __popc(m1) + __popc(m2 & below)] = uint8_t(lane + 64);
+        if (lane == 0) flags[FLAG_COUNT] = __popc(m0) + __popc(m1) + __popc(m2);
     }
     __syncthreads();
     PROF(20);
-    return int(flags[63]);
+    return int(flags[FLAG_COUNT]);
 }
 
 // The same from a packed row: cnt entries (pos << 8) | value, the other bytes
@@ -167,7 +174,7 @@ __device__ __forceinline__ int load_packed(const uint32_t* __restrict__ pk, int 
     uint8_t* xs = reinterpret_cast<uint8_t*>(big2);
     float* wpw = res + RES;
     constexpr int NB = CI * P0, NB16 = (NB + 15) / 16;
-    if (threadIdx.x < 64) flags[threadIdx.x] = 0;
+    if (threadIdx.x < FLAG_WORDS) flags[threadIdx.x] = 0;
     for (int i = threadIdx.x; i < NB16; i += NT) reinterpret_cast<uint4*>(xs)[i] = make_uint4(0, 0, 0, 0);
     stage(F + OFF_W0T, CI * C + C, nullptr, 0, big2 + STEM_W);     // (after the bytes: STEM_W >= NB16 * 4)
     stage(F + OFF_BLK + B_WPT, C * C, F + OFF_BLK + B_BP, C, wpw);
@@ -185,15 +192,18 @@ __device__ __forceinline__ int load_packed(const uint32_t* __restrict__ pk, int 
         for (int j = NB / 16 * 16 + threadIdx.x; j < NB; j += NT) copy_to[j] = xs[j];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     if (warp == 0) {
-        const bool f0 = flags[lane] != 0, f1 = lane + 32 < CI && flags[lane + 32] != 0;
-        const uint32_t m0 = __ballot_sync(0xffffffffu, f0), m1 = __ballot_sync(0xffffffffu, f1);
+        const bool f0 = flags[lane] != 0, f1 = lane + 32 < CI && flags[lane + 32] != 0,
+                   f2 = lane + 64 < CI && flags[lane + 64] != 0;
+        const uint32_t m0 = __ballot_sync(0xffffffffu, f0), m1 = __ballot_sync(0xffffffffu, f1),
+                       m2 = __ballot_sync(0xffffffffu, f2);
         const uint32_t below = (1u << lane) - 1u;
         if (f0) list[__popc(m0 & below)] = uint8_t(lane);
         if (f1) list[__popc(m0) + __popc(m1 & below)] = uint8_t(lane + 32);
-        if (lane == 0) flags[63] = __popc(m0) + __popc(m1);
+        if (f2) list[__popc(m0) + __popc(m1) + __popc(m2 & below)] = uint8_t(lane + 64);
+        if (lane == 0) flags[FLAG_COUNT] = __popc(m0) + __popc(m1) + __popc(m2);
     }
     __syncthreads();
-    return int(flags[63]);
+    return int(flags[FLAG_COUNT]);
 }
 
 }  // namespace fast

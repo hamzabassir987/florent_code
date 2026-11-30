@@ -13,7 +13,11 @@ import sys
 from array import array
 
 PATCH, HALF = 17, 8
-ACTOR_CH, SCALARS = 62, 50   # 60th channel: planned conveyor direction (1..8); 61st: rounds since hit (0..10); 62nd: known hidden enemy mine (one-hot)
+# The encoder's layout (bots/econ/encoder.py): 75 channels, 80 scalars (v2). A
+# student trained on an older layout (61 / 62 channels, 50 scalars) gets the
+# first actor_ch channels and the first `scalars` scalars (both appended last).
+ACTOR_CH, ENC_SCALARS = 75, 80
+LEGACY_SCALARS = 50
 COSTS = 40
 BITS = 32
 AMAX = 255                   # activations / inputs: 0..255
@@ -63,6 +67,8 @@ G0 = GEOS[0]
 WIN, S = G0.win, G0.s
 # encoder channel layout (bots/econ/encoder.py)
 C_STALE, C_VISIT, C_ATTR_STALE, C_HP, C_RAY, C_PATH, C_HIT = 29, 30, 31, 42, 48, 59, 60
+C_ROUTE, C_NEED, C_ECORE = 62, 63, 64
+S_CLOCK, S_NAV, S_ECORE_KNOWN, S_ECON, S_MYMSG = 50, 51, 66, 67, 70
 
 
 def _tdiv(a, b):
@@ -70,11 +76,12 @@ def _tdiv(a, b):
     return a // b if a >= 0 else -((-a) // b)
 
 
-def quantize(raw):
-    """Raw encoder ints (spatial channel-major, then the scalars) -> 0..255 (as quantize_actor in C++)."""
+def quantize(raw, nsc=ENC_SCALARS):
+    """Raw ints (spatial channel-major, then nsc scalars) -> 0..255 (as quantize_actor in C++;
+    nsc = 50: the layout before v2)."""
     P2 = PATCH * PATCH
     q = [0] * len(raw)
-    nch = (len(raw) - SCALARS) // P2          # the input's channel count (61 or 62)
+    nch = (len(raw) - nsc) // P2              # the input's channel count
     for c in range(nch):
         base = c * P2
         for i in range(P2):
@@ -91,11 +98,18 @@ def quantize(raw):
                 o = v * 32
             elif C_RAY <= c < C_RAY + 11:   # the 11 ray channels
                 o = v * 8
+            elif c == C_ROUTE:
+                o = v * 64
+            elif c == C_NEED:
+                o = v * 4
+            elif c == C_ECORE:
+                o = v * 127
             else:
                 o = 255
             q[base + i] = 0 if o < 0 else (AMAX if o > AMAX else o)
     s0 = nch * P2
-    for i in range(SCALARS):
+    v2 = nsc > LEGACY_SCALARS
+    for i in range(nsc):
         v = raw[s0 + i]
         o = 0
         if i <= 5 or 36 <= i <= 39:
@@ -104,6 +118,8 @@ def quantize(raw):
             o = _tdiv(v * 255, 100)
         elif i in (7, 8):
             o = v * 32
+        elif i == 9 and v2:
+            o = v
         elif i in (9, 10, 11, 16):
             o = _tdiv(v, 4)
         elif i in (12, 17):
@@ -114,8 +130,16 @@ def quantize(raw):
             o = v * 4
         elif i == 15:
             o = v * 16
-        elif i >= COSTS:
+        elif COSTS <= i < COSTS + 10:
             o = _tdiv(v, 2)
+        elif i == S_CLOCK:
+            o = v
+        elif S_NAV <= i < S_ECORE_KNOWN:
+            o = v if (i - S_NAV) % 5 == 0 else (255 if v else 0)
+        elif i == S_ECORE_KNOWN or i >= S_MYMSG:
+            o = 255 if v else 0
+        elif S_ECON <= i < S_ECON + 3:
+            o = v * 16
         q[s0 + i] = 0 if o < 0 else (AMAX if o > AMAX else o)
     return q
 
@@ -171,6 +195,7 @@ class StudentPolicy:
         # input channels the student was trained on: 61 (before the mine channel) or 62;
         # extra encoder channels (appended last) are dropped in logits()
         self.actor_ch = AC = data.get("actor_ch", 61)
+        self.nsc = NS = data.get("scalars", LEGACY_SCALARS)
         for pd in data["policies"]:
             p = pd["policy"]
             P = {"shifts": pd["shifts"], "n": pd["nlogits"]}
@@ -184,7 +209,7 @@ class StudentPolicy:
                 dw = pd[f"dw_w{b}"]
                 P[f"dw{b}"] = [[dw[c * 9 + k] for k in range(9)] for c in range(C)]
                 P[f"dwb{b}"] = pd[f"dw_b{b}"]
-            F = C + SCALARS
+            F = C + NS
             fw = pd["fc_w"]
             P["fc"] = [[fw[j * F + i] for i in range(F)] for j in range(self.hidden)]
             P["fc_b"] = pd["fc_b"]
@@ -244,7 +269,7 @@ class StudentPolicy:
     def features(self, policy, q):
         P = self.pol[policy]
         sh = P["shifts"]
-        nch = (len(q) - SCALARS) // (PATCH * PATCH)
+        nch = (len(q) - self.nsc) // (PATCH * PATCH)
         xs = [_pack(q, c) for c in range(nch)]
         g = G0
         h = self._pointwise(g, xs, P["stem_g"], P["stem_b"], sh[0])
@@ -259,7 +284,7 @@ class StudentPolicy:
                 h = self._depthwise(g, t, hb if b % 2 else None, P[f"dw{b}"], P[f"dwb{b}"], sh[2 + 2 * b])
         centre = [(v >> (g.centre * BITS)) & SLOT for v in h]
         s0 = nch * PATCH * PATCH
-        f = centre + list(q[s0:s0 + SCALARS])
+        f = centre + list(q[s0:s0 + self.nsc])
         acc = list(P["fc_b"])
         fcT = P["fcT"]
         for i, fi in enumerate(f):
@@ -287,10 +312,11 @@ class StudentPolicy:
         """Float logits for the head decoder (integer / 2^logit_shift, exactly representable)."""
         d = float(1 << self.logit_shift)
         P2 = PATCH * PATCH
-        nch = (len(raw) - SCALARS) // P2
-        if nch > self.actor_ch:                  # an older student: drop the channels it never saw (appended last)
-            raw = list(raw[:self.actor_ch * P2]) + list(raw[nch * P2:])
-        return [v / d for v in self.logits_int(policy, quantize(raw))]
+        nch = (len(raw) - ENC_SCALARS) // P2
+        if nch != self.actor_ch or self.nsc != ENC_SCALARS:   # an older student: the channels / scalars it saw (appended last)
+            s0 = nch * P2
+            raw = list(raw[:self.actor_ch * P2]) + list(raw[s0:s0 + self.nsc])
+        return [v / d for v in self.logits_int(policy, quantize(raw, self.nsc))]
 
 
 def reference_logits(model, policy, q):
@@ -304,7 +330,7 @@ def reference_logits(model, policy, q):
         v >>= s
         return 0 if v < 0 else (AMAX if v > AMAX else v)
 
-    nch = (len(q) - SCALARS) // P2
+    nch = (len(q) - model.nsc) // P2
     x = [[q[c * P2 + i] for i in range(P2)] for c in range(nch)]
     h = [[act(P["stem_b"][co] + sum(P["stem"][co][ci] * x[ci][i] for ci in range(nch)), sh[0]) for i in range(P2)] for co in range(C)]
     hb = h
@@ -329,6 +355,6 @@ def reference_logits(model, policy, q):
             hb = h
     centre = [h[c][HALF * PATCH + HALF] for c in range(C)]
     s0 = nch * P2
-    f = centre + list(q[s0:s0 + SCALARS])
+    f = centre + list(q[s0:s0 + model.nsc])
     hid = [act(P["fc_b"][j] + sum(w * f[i] for i, w in enumerate(P["fc"][j])), sh[-1]) for j in range(len(P["fc"]))]
     return [P["out_b"][j] + sum(w * hid[i] for i, w in enumerate(P["out"][j])) for j in range(P["n"])]

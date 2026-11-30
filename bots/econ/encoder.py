@@ -21,11 +21,25 @@ CH_PATH = 1   # builders only: planned conveyor cell, value = conveyor direction
 CH_HIT = 1    # rounds since a unit / building on the tile was seen losing HP, cap HIT_CAP (= never)
 HIT_CAP = 10
 CH_MINE = 1   # known hidden enemy mine (detected by a builder's attack probe, or reported): 1
-ACTOR_CH = CH_TERRAIN + CH_OWN + CH_ENEMY + CH_OCC + CH_STALE + CH_VISIT + CH_ATTR_STALE + CH_DIR + CH_HP + CH_THREAT + CH_RAY + CH_PATH + CH_HIT + CH_MINE
+# v2 inputs (as engine/src/obs.hpp)
+CH_ROUTE = 1  # builders only, planned cells: 1 still to build, 2 our conveyor / splitter there, 3 broken
+CH_NEED = 1   # builders only: conveyors still missing to the core (ore source: for its line), cap NEED_CAP
+NEED_CAP = 63
+CH_ECORE = 1  # enemy core: 2 known, 1 candidate
+MSG_BITS, MSG_PERIOD = 10, 5
+CH_MSG = MSG_BITS
+ACTOR_CH = (CH_TERRAIN + CH_OWN + CH_ENEMY + CH_OCC + CH_STALE + CH_VISIT + CH_ATTR_STALE + CH_DIR + CH_HP + CH_THREAT + CH_RAY + CH_PATH + CH_HIT + CH_MINE
+            + CH_ROUTE + CH_NEED + CH_ECORE + CH_MSG)
 ACTOR_SPATIAL = ACTOR_CH * PATCH * PATCH
-ACTOR_SCALARS = 50
 ACTOR_COSTS = 40   # 40..49: current prices (conveyor, splitter, harvester, barrier, gunner,
                    # sentinel, launcher, spike, mine, builder bot)
+S_CLOCK = 50       # window rounds left (0 here; set by the bot)
+S_NAV = 51         # 3 targets x (distance cap 254 / 255 none, 4 step flags N E S W)
+NAV_TARGETS = 3
+S_ECORE_KNOWN = S_NAV + 5 * NAV_TARGETS
+S_ECON = S_ECORE_KNOWN + 1
+S_MYMSG = S_ECON + 3
+ACTOR_SCALARS = S_MYMSG + MSG_BITS   # 80
 C_TERRAIN = 0
 C_OWN = C_TERRAIN + CH_TERRAIN
 C_ENEMY = C_OWN + CH_OWN
@@ -40,6 +54,10 @@ C_RAY = C_THREAT + CH_THREAT
 C_PATH = C_RAY + CH_RAY
 C_HIT = C_PATH + CH_PATH
 C_MINE = C_HIT + CH_HIT
+C_ROUTE = C_MINE + CH_MINE
+C_NEED = C_ROUTE + CH_ROUTE
+C_ECORE = C_NEED + CH_NEED
+C_MSG = C_ECORE + CH_ECORE
 _NXY = ((0, -1), (1, 0), (0, 1), (-1, 0))   # N, E, S, W
 _NDIR = (1, 3, 5, 7)                        # engine Dir codes of N, E, S, W
 
@@ -142,7 +160,12 @@ class ObsMemory:
         self.visit_round = [-1] * n
         self.hit_round = [-1] * n
         self.emine = [0] * n   # known hidden enemy mines (as ObsMemory::emine in C++)
+        self.conv_lost = [0] * n   # our conveyor / splitter died here (as C++)
+        self.bot_msg = [0] * n     # our builders' intentions at their remembered positions
+        self.my_msg = 0
         self._plan_sig, self._plan = None, None   # plan_paths cache
+        self._route_sig, self._route = None, None # route_info cache (plan, src, miss, harvesters)
+        self._nav_key, self._nav = None, None     # nav_field cache
         self.attr_seen_round = [-1] * n
         self.bus_q = [[] for _ in range(5)]
         self.snap, self.snap_ore = set(), [0] * n
@@ -558,6 +581,10 @@ class ObsMemory:
                         gone_eatk.append((t, EATK_TYPES.index(old_type)))
                     if old_team == team and old_type in MINE_TYPES:
                         gone_mine.append((t, MINE_TYPES.index(old_type)))
+                    if old_team == team and old_type in (CONVEYOR, SPLITTER):
+                        self.conv_lost[t] = 1
+            if self.bld_id[t] >= 0 and self.bld_team[t] == team and self.bld_type[t] in (CONVEYOR, SPLITTER):
+                self.conv_lost[t] = 0
         # hidden enemy mines: the attack probe (as in C++, see emine in obs.hpp); a
         # visible building or our own builder on a tile means no hidden mine there
         gone_emine = []
@@ -586,11 +613,14 @@ class ObsMemory:
     def plan_paths(self):
         """plan_paths_uncached, reused while the planner's inputs (remembered
         terrain, building types and teams) are unchanged since the last call."""
-        sig = (array("b", self.terrain).tobytes(), array("b", self.bld_type).tobytes(),
-               array("b", self.bld_team).tobytes())
+        sig = self._sig()
         if sig != self._plan_sig:
             self._plan_sig, self._plan = sig, self.plan_paths_uncached()
-        return self._plan
+        return self._plan[0]
+
+    def _sig(self):
+        return (array("b", self.terrain).tobytes(), array("b", self.bld_type).tobytes(),
+                array("b", self.bld_team).tobytes())
 
     def plan_paths_uncached(self):
         """Conveyor planner, identical to ObsMemory::plan_paths (engine/src/obs.cpp):
@@ -625,6 +655,7 @@ class ObsMemory:
 
         dist = bfs()
         plan = [0] * N
+        src = [-1] * N
         owner = [-1] * N
         load = [0] * N
         ores = list(compress(range(N), map(_ORE_SET.__contains__, terrain)))
@@ -641,6 +672,7 @@ class ObsMemory:
                         best, bd = nt, dist[nt]
                 if best < 0 or bd == 0:
                     continue
+                src[s] = best
                 path = []
                 c, joined = best, -1
                 while dist[c] > 0:
@@ -665,7 +697,121 @@ class ObsMemory:
                             if owner[t] == joined:
                                 blocked[t] = True
                         dist = bfs()
-        return plan
+        return plan, src
+
+    def route_info(self):
+        """As ObsMemory::route_info: (plan, route, need, harv_known, harv_connected, broken)."""
+        sig = self._sig()
+        if sig != self._plan_sig:
+            self._plan_sig, self._plan = sig, self.plan_paths_uncached()
+        if self._route_sig is not sig:
+            W, H, N, team = self.W, self.H, self.W * self.H, self.team
+            plan, src = self._plan
+            bid, bty, btm = self.bld_id, self.bld_type, self.bld_team
+            own_conv = [bid[t] >= 0 and btm[t] == team and bty[t] in (CONVEYOR, SPLITTER) for t in range(N)]
+            miss = [-1] * N
+            pcells = [t for t in range(N) if plan[t]]
+            for t0 in pcells:
+                if miss[t0] >= 0:
+                    continue
+                chain, c, base = [], t0, 0
+                while c >= 0 and plan[c] and miss[c] < 0 and len(chain) <= N:
+                    chain.append(c)
+                    d = plan[c]
+                    x, y = c % W + (d == 3) - (d == 7), c // W + (d == 5) - (d == 1)
+                    c = y * W + x if 0 <= x < W and 0 <= y < H else -1
+                if c >= 0 and plan[c] and miss[c] >= 0:
+                    base = miss[c]
+                for t in reversed(chain):
+                    base += 0 if own_conv[t] else 1
+                    miss[t] = base
+            need = [0] * N
+            for t in pcells:
+                need[t] = min(NEED_CAP, miss[t])
+            nb = _neighbours(W, H)
+            harv = conn = 0
+            for t in range(N):
+                if src[t] >= 0:
+                    need[t] = min(NEED_CAP, miss[src[t]])
+                if bid[t] >= 0 and btm[t] == team and bty[t] == HARVESTER:
+                    harv += 1
+                    ok = src[t] >= 0 and miss[src[t]] == 0
+                    if not ok:
+                        for _, nt in nb[t]:
+                            if bid[nt] >= 0 and btm[nt] == team and bty[nt] == CORE:
+                                ok = True
+                                break
+                    conn += ok
+            self._route_sig, self._route = sig, (plan, pcells, own_conv, need, harv, conn)
+        plan, pcells, own_conv, need, harv, conn = self._route
+        lost = self.conv_lost
+        route = {}
+        broken = 0
+        for t in pcells:
+            if lost[t]:
+                route[t] = 3
+                broken += 1
+            else:
+                route[t] = 2 if own_conv[t] else 1
+        return plan, route, need, harv, conn, broken
+
+    def enemy_core_tiles(self):
+        """As ObsMemory::enemy_core_tiles: (dict tile -> 2 known / 1 candidate, known)."""
+        team, bid, bty, btm = self.team, self.bld_id, self.bld_type, self.bld_team
+        ec = {}
+        own = []
+        for t in compress(range(len(bid)), map((-1).__lt__, bid)):
+            if bty[t] == CORE:
+                if btm[t] != team:
+                    ec[t] = 2
+                else:
+                    own.append(t)
+        if ec:
+            return ec, True
+        for s in range(3):
+            if not (self.sym_alive >> s) & 1:
+                continue
+            for t in own:
+                mt = self.mirror(t, s)
+                if self.seen_round[mt] < 0:
+                    ec[mt] = 1
+        return ec, False
+
+    def nav_fields(self, ec):
+        """As ObsMemory::nav_field for the 3 targets (free ore, our core, enemy core), cached."""
+        sig = self._sig()
+        key = (sig, tuple(sorted(ec)))
+        if self._nav_key != key:
+            W, H, N, team = self.W, self.H, self.W * self.H, self.team
+            ter, bid, bty, btm = self.terrain, self.bld_id, self.bld_type, self.bld_team
+            nb = _neighbours(W, H)
+            walk = [ter[t] != T_WALL and ter[t] != T_VOID and (bid[t] < 0 or bty[t] in (CONVEYOR, SPLITTER, MINE))
+                    for t in range(N)]
+            tgt = ([(ter[o] == T_ORE_TI or ter[o] == T_ORE_VO) and bid[o] < 0 for o in range(N)],
+                   [bid[o] >= 0 and bty[o] == CORE and btm[o] == team for o in range(N)],
+                   [o in ec for o in range(N)])
+            fields = []
+            for is_t in tgt:
+                dist = [-1] * N
+                q = []
+                for t in range(N):
+                    if walk[t]:
+                        for _, o in nb[t]:
+                            if is_t[o]:
+                                dist[t] = 0
+                                q.append(t)
+                                break
+                h = 0
+                while h < len(q):
+                    t = q[h]; h += 1
+                    d1 = dist[t] + 1
+                    for _, nt in nb[t]:
+                        if dist[nt] < 0 and walk[nt]:
+                            dist[nt] = d1
+                            q.append(nt)
+                fields.append(dist)
+            self._nav_key, self._nav = key, fields
+        return self._nav
 
     def encode(self, ad):
         W, H, team = self.W, self.H, self.team
@@ -844,20 +990,57 @@ class ObsMemory:
         scalars[ACTOR_COSTS:ACTOR_COSTS + 10] = ad.costs()
         scalars[36:40] = [int(own_reaches_enemy_core), int(own_core_confirmed),
                           int(enemy_reaches_own_core), int(enemy_core_confirmed)]
-        if typ == BUILDER:                       # planned conveyor paths (builders only)
-            plan = self.plan_paths()
-            base = C_PATH * cs
-            for dy in range(-HALF, HALF + 1):
-                y = ay + dy
-                if not 0 <= y < H:
+        # planned paths, route state, conveyors needed (builders); enemy core; intentions
+        plan, route, need, harv, conn, broken = self.route_info()
+        ec, ec_known = self.enemy_core_tiles()
+        bmsg = self.bot_msg
+        for dy in range(-HALF, HALF + 1):
+            y = ay + dy
+            if not 0 <= y < H:
+                continue
+            row = (dy + HALF) * PATCH + HALF
+            for dx in range(-HALF, HALF + 1):
+                x = ax + dx
+                if not 0 <= x < W:
                     continue
-                row = base + (dy + HALF) * PATCH + HALF
-                for dx in range(-HALF, HALF + 1):
-                    x = ax + dx
-                    if 0 <= x < W:
-                        v = plan[y * W + x]
-                        if v:
-                            ch[row + dx] = v
+                t, cell = y * W + x, row + dx
+                if typ == BUILDER:
+                    if plan[t]:
+                        ch[C_PATH * cs + cell] = plan[t]
+                        ch[C_ROUTE * cs + cell] = route[t]
+                    if need[t]:
+                        ch[C_NEED * cs + cell] = need[t]
+                if t in ec:
+                    ch[C_ECORE * cs + cell] = ec[t]
+                if bmsg[t] and bot_id[t] >= 0 and bot_team[t] == team:
+                    m = bmsg[t]
+                    for b in range(MSG_BITS):
+                        if (m >> b) & 1:
+                            ch[(C_MSG + b) * cs + cell] = 1
+        scalars[S_CLOCK] = 0
+        if typ == BUILDER:
+            fields = self.nav_fields(ec)
+            a = ay * W + ax
+            for k in range(NAV_TARGETS):
+                dist = fields[k]
+                da = dist[a]
+                o = S_NAV + 5 * k
+                if da < 0:
+                    scalars[o] = 255
+                    continue
+                scalars[o] = min(254, da)
+                for j, (ddx, ddy) in enumerate(_NXY):
+                    x, y = ax + ddx, ay + ddy
+                    if 0 <= x < W and 0 <= y < H:
+                        nd = dist[y * W + x]
+                        scalars[o + 1 + j] = int(0 <= nd < da)
+        else:
+            for k in range(NAV_TARGETS):
+                scalars[S_NAV + 5 * k] = 255
+        scalars[S_ECORE_KNOWN] = int(ec_known)
+        scalars[S_ECON:S_ECON + 3] = [harv, conn, min(255, broken)]
+        for b in range(MSG_BITS):
+            scalars[S_MYMSG + b] = (self.my_msg >> b) & 1
         return out, scalars
 
 

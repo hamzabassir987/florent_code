@@ -114,14 +114,14 @@ __global__ void __launch_bounds__(fast::NT, 1) bwd_fast_kernel(const uint8_t* __
     float* scr = scratch + long(blockIdx.x) * SCRATCH;
     float* G = gacc + long(blockIdx.x) * NW;
     uint32_t* flags = reinterpret_cast<uint32_t*>(big2 + FAST_LIST);
-    uint8_t* list = reinterpret_cast<uint8_t*>(flags + 64);
-    __shared__ uint8_t keep_list[64];               // the stem's channel list (big2 is overwritten by the recompute)
+    uint8_t* list = reinterpret_cast<uint8_t*>(flags + fast::FLAG_WORDS);
+    __shared__ uint8_t keep_list[fast::LIST_BYTES];  // the stem's channel list (big2 is overwritten by the recompute)
     __shared__ int keep_nl;
     for (long s = blockIdx.x; s < n; s += gridDim.x) {
         const uint8_t* xs = x + s * long(CI * P0);
         PROF0(44);
         const int nl = fast::load_sample(xs, F, big2, res, list, flags, nullptr);
-        if (threadIdx.x < 64) keep_list[threadIdx.x] = list[threadIdx.x];
+        if (threadIdx.x < fast::LIST_BYTES) keep_list[threadIdx.x] = list[threadIdx.x];
         if (threadIdx.x == 0) keep_nl = nl;
         fast::forward_staged(F, big1, big2, res, list, nl, scr);
         if (threadIdx.x < C) res[threadIdx.x] = gout[s * C + threadIdx.x];

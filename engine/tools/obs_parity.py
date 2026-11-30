@@ -288,6 +288,23 @@ def run_game(L, map_path, seed, rounds, rng, stats):
                 stats["units"] += 1
                 if any(pch[E.C_PATH * E.PATCH * E.PATCH:(E.C_PATH + 1) * E.PATCH * E.PATCH]):
                     stats["path_encodings"] = stats.get("path_encodings", 0) + 1
+                P2 = E.PATCH * E.PATCH
+                rb = pch[E.C_ROUTE * P2:(E.C_ROUTE + 1) * P2]
+                for code, key in ((1, "route_todo"), (2, "route_built"), (3, "route_broken")):
+                    if code in rb:
+                        stats[key] = stats.get(key, 0) + 1
+                if any(pch[E.C_NEED * P2:(E.C_NEED + 1) * P2]):
+                    stats["need_enc"] = stats.get("need_enc", 0) + 1
+                ecb = pch[E.C_ECORE * P2:(E.C_ECORE + 1) * P2]
+                if 2 in ecb:
+                    stats["ecore_known_enc"] = stats.get("ecore_known_enc", 0) + 1
+                elif 1 in ecb:
+                    stats["ecore_cand_enc"] = stats.get("ecore_cand_enc", 0) + 1
+                for k in range(E.NAV_TARGETS):
+                    if psc[E.S_NAV + 5 * k] < 255:
+                        stats["nav%d" % k] = stats.get("nav%d" % k, 0) + 1
+                if psc[E.S_ECON + 1]:
+                    stats["econ_connected"] = stats.get("econ_connected", 0) + 1
                 hb = E.C_HIT * E.PATCH * E.PATCH
                 if any(0 < 1 + v < 1 + E.HIT_CAP for v in pch[hb:hb + E.PATCH * E.PATCH] if v < E.HIT_CAP):
                     stats["hit_encodings"] = stats.get("hit_encodings", 0) + 1
@@ -563,6 +580,9 @@ def main():
     print(f"critic checks: {stats['critic_checks']}, failures: {stats['critic_bad']}")
     print(f"visit-history checks: {stats['visit_checks']}")
     print(f"encodings with a planned conveyor path: {stats.get('path_encodings', 0)}")
+    print("v2 inputs (encodings showing): route to build %d, built %d, broken %d; conveyors needed %d; enemy core known %d, candidates %d; "
+          "nav ore %d core %d enemy core %d; connected harvesters %d" % tuple(stats.get(k, 0) for k in (
+              "route_todo", "route_built", "route_broken", "need_enc", "ecore_known_enc", "ecore_cand_enc", "nav0", "nav1", "nav2", "econ_connected")))
     print(f"encodings showing a recent hit (C_HIT < {E.HIT_CAP}): {stats.get('hit_encodings', 0)}")
     print(f"encodings showing a known hidden enemy mine (C_MINE): {stats.get('mine_encodings', 0)}")
     print(f"team reports posted: {stats.get('reports', 0)} (with the spawn bit: {stats.get('spawn_bits', 0)})")
