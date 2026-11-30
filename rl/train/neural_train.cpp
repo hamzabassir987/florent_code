@@ -24,7 +24,7 @@
 // whose KL(old || new) is over KL_STOP ends the iteration's updates.
 //
 // Eval: every eval_every iterations, eval_games games of the live net against
-// the frozen one (half on each side), sampled then greedy; >= PROMOTE greedy
+// the frozen one (half on each side), sampled then greedy; >= PROMOTE sampled
 // wins promotes the live net. Greedy game 0 is logged to replays/
 // (rl/tools/make_replay.py turns it into an official .replay26).
 //
@@ -91,7 +91,9 @@ constexpr double ADV_CLIP = 6.0;
 constexpr double KL_STOP = 0.03;
 constexpr double CLIP_POL = 1.0, CLIP_VAL = 1.0;    // gradient-norm clip per model
 constexpr float VALUE_COEF = 0.5f;
-constexpr float PROMOTE = 0.85f;
+// promotion threshold (env PROMOTE, default 0.75 on the sampled eval of 200 games)
+static const float PROMOTE = std::getenv("PROMOTE") ? float(std::atof(std::getenv("PROMOTE"))) : 0.75f;
+static const bool PROMOTE_GREEDY = std::getenv("PROMOTE_GREEDY") && std::atoi(std::getenv("PROMOTE_GREEDY")) != 0;
 static int CRITIC_BATCH = 4000;                      // rows per critic inference forward (env CRITIC_BATCH)
 static int MICRO = 4000;                              // rows per forward/backward when training (env MICRO)
 constexpr int CRITIC_QUEUE = 40000;                 // queued critic rows before an early flush
@@ -2300,7 +2302,7 @@ int main(int argc, char** argv) {
         if (it % env_int("SAVE_EVERY", 10) == 0 || it == iterations) torch::save(net, out);
         if (it % env_int("SNAP_EVERY", 400) == 0) torch::save(net, (run_dir / ("model_" + std::to_string(it) + ".pt")).string());
 
-        // ---- eval vs frozen: sampled, then greedy (greedy decides promotion)
+        // ---- eval vs frozen: sampled, then greedy (the sampled one decides promotion; PROMOTE_GREEDY=1: the greedy one)
         if (K.eval_every > 0 && it % K.eval_every == 0) {
             net->eval();
             for (int mode = 0; mode < 2; mode++) {
@@ -2339,12 +2341,14 @@ int main(int argc, char** argv) {
                     write_game(gamef, mapf, ev_slots[0].seed, ev_slots[0].m.game, log0);
                     std::cout << "  " << lfmt::label("") << "replay log " << gamef << " (" << fs::path(ev_slots[0].map_path).filename().string()
                               << ", live is team A) -> rl/tools/make_replay.py" << std::endl;
-                    if (wr >= PROMOTE) {
-                        copy_model(net, frozen);
-                        torch::save(frozen, (run_dir / "frozen.pt").string());
-                        promoted = true;
-                        std::cout << "  promoting frozen opponent" << std::endl;
-                    }
+                }
+                // promotion on the sampled eval (the policy trains and plays sampled; a
+                // high-entropy policy's argmax can be a do-nothing policy: all coin flips)
+                if (greedy == PROMOTE_GREEDY && wr >= PROMOTE) {
+                    copy_model(net, frozen);
+                    torch::save(frozen, (run_dir / "frozen.pt").string());
+                    promoted = true;
+                    std::cout << "  promoting frozen opponent" << std::endl;
                 }
                 winrate_log << it << "," << (greedy ? "greedy" : "sample") << "," << wins << "," << games << "," << wr
                             << "," << rounds / std::max(1L, games) << "," << int(promoted) << std::endl;
