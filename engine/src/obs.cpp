@@ -14,7 +14,7 @@ void ObsMemory::init(const Game& g, int team_) {
     terrain.assign(n, T_UNKNOWN);
     emine.assign(n, 0);
     conv_lost.assign(n, 0);
-    bot_msg.assign(n, 0);
+    tag_msg.fill(0);
     my_msg = 0;
     bld_id.assign(n, -1);
     bld_type.assign(n, -1);
@@ -67,7 +67,14 @@ static const int EATK_MINE_CODE = 5;   // G_EATK code 5: a known hidden enemy mi
 static const int MINE_TYPES[6] = {LAUNCHER, SPIKE, GUNNER, SENTINEL, MINE, HARVESTER};
 static int code_of(const int* types, int n, int type) { for (int i = 0; i < n; i++) if (types[i] == type) return i; return -1; }
 static uint32_t content(uint32_t w) { return w & ~(W_MARK | W_SPAWN | (3u << 28)); }
+// G_MYB words carry no symmetry bits: tile 0..10, tag 11..16, intention 17..26
+// (the core's status word, tag 63: bit 17 = under attack), round % 8 27..29
+static constexpr uint32_t W_CORE_ALARM = 1u << 17;
+static uint32_t content_g(int grp, uint32_t w) { return grp == G_MYB ? (w & ~(W_MARK | W_SPAWN)) : content(w); }
 static int round_from6(int now, int r6) { return now - ((now - r6) & 63); }
+static int round_from3(int now, int r3) { return now - ((now - r3) & 7); }
+static constexpr int MYB_TTL = 7;          // own builders' posts: forgotten after this many rounds (round % 8)
+static constexpr int MINE_CONV_LOST = 6;   // G_MINE code 6: one of our conveyors / splitters died (removal only)
 static int cheb(int a, int b, int W) { return std::max(std::abs(a % W - b % W), std::abs(a / W - b / W)); }
 
 int ObsMemory::own_count(int type) const {
@@ -197,14 +204,20 @@ void ObsMemory::merge_store(const int64_t* store, int round) {
         int grp = 0; while (grp + 1 < BUS_GROUPS && i >= BUS_BASE[grp + 1]) grp++;
         const int t = w & 0x7FF;
         if (t >= N) continue;
-        if (const int ss = int(w >> 28 & 3u); ss && sym < 0 && (sym_alive >> (ss - 1) & 1)) sym_alive = uint8_t(1u << (ss - 1));
+        if (grp != G_MYB)
+            if (const int ss = int(w >> 28 & 3u); ss && sym < 0 && (sym_alive >> (ss - 1) & 1)) sym_alive = uint8_t(1u << (ss - 1));
         if (w & W_SPAWN) snap_spawn = true;
-        snap.insert(uint32_t(grp) << 28 | content(w));
-        if (grp == G_MYB || grp == G_EB) {
+        snap.insert(uint32_t(grp) << 28 | content_g(grp, w));
+        if (grp == G_MYB) {
+            const int tag = (w >> 11) & 63, rr = round_from3(round, (w >> 27) & 7);
+            if (tag == TAG_CORE) { if (w & W_CORE_ALARM) core_alarm_round = std::max(core_alarm_round, rr); continue; }
+            if (round - rr > MYB_TTL) continue;
+            tag_msg[tag] = uint16_t((w >> 17) & ((1u << MSG_BITS) - 1));
+            place_reported_bot(*this, team, tag, t, rr);
+        } else if (grp == G_EB) {
             const int tag = (w >> 11) & 63, rr = round_from6(round, (w >> 17) & 63);
-            if (grp == G_MYB && tag == TAG_CORE) { if (w & W_ALARM) core_alarm_round = std::max(core_alarm_round, rr); continue; }
             if (round - rr > g_bus.enemy_bot_ttl) continue;
-            place_reported_bot(*this, grp == G_MYB ? team : enemy, tag, t, rr);
+            place_reported_bot(*this, enemy, tag, t, rr);
         } else if (grp == G_ORE) {
             const int kind = (w >> 11) & 1, x = t % W, y = t / W;
             const uint32_t bits = (w >> 12) & 0x7FFF;
@@ -221,6 +234,15 @@ void ObsMemory::merge_store(const int64_t* store, int round) {
             const bool eatk = grp == G_EATK;
             const int code = (w >> 11) & 7;
             if (eatk && code == EATK_MINE_CODE) { emine[t] = (w & W_REMOVE) ? 0 : 1; continue; }   // a reported hidden mine
+            if (!eatk && code == MINE_CONV_LOST) {                                                 // one of our conveyors died
+                if (w & W_REMOVE) {
+                    conv_lost[t] = 1;
+                    if (bld_id[t] >= 0 && bld_team[t] == team && (bld_type[t] == CONVEYOR || bld_type[t] == SPLITTER)) {
+                        bld_id[t] = -1; bld_type[t] = -1; bld_team[t] = -1; bld_dir[t] = -1; bld_hp[t] = -1;
+                    }
+                }
+                continue;
+            }
             if (code >= (eatk ? 5 : 6)) continue;
             const int type = eatk ? EATK_TYPES[code] : MINE_TYPES[code], owner = eatk ? enemy : team;
             if (w & W_REMOVE) {
@@ -240,7 +262,7 @@ void ObsMemory::merge_store(const int64_t* store, int round) {
     // reported builders older than the ttl are forgotten
     for (int idx = 0; idx < 128; idx++) {
         const int t = rep_bot_tile[idx];
-        if (t < 0 || round - rep_bot_round[idx] <= g_bus.enemy_bot_ttl) continue;
+        if (t < 0 || round - rep_bot_round[idx] <= (idx < 64 * (team + 1) && idx >= 64 * team ? MYB_TTL : g_bus.enemy_bot_ttl)) continue;
         if (bot_id[t] == ((1 << 28) | idx)) { bot_id[t] = -1; bot_team[t] = -1; bot_dir[t] = -1; bot_hp[t] = -1; }
         rep_bot_tile[idx] = -1;
     }
@@ -270,6 +292,7 @@ void ObsMemory::update(const Game& g, int actor) {
     if (born < 0) born = round;
     is_builder = me.type == BUILDER;
     std::vector<std::pair<int, int>> gone_eatk, gone_mine;   // (tile, code) of buildings seen gone now
+    std::vector<int> gone_conv;                              // our conveyors / splitters seen gone now
     std::vector<std::pair<int, int>> enemy_bots;             // (tile, tag) visible now
     bool enemy_near = false;
     for (int t : tiles) {
@@ -327,7 +350,7 @@ void ObsMemory::update(const Game& g, int actor) {
             if (!same) {
                 if (old_team == enemy) { const int c = code_of(EATK_TYPES, 5, old_type); if (c >= 0) gone_eatk.push_back({t, c}); }
                 if (old_team == team) { const int c = code_of(MINE_TYPES, 6, old_type); if (c >= 0) gone_mine.push_back({t, c}); }
-                if (old_team == team && (old_type == CONVEYOR || old_type == SPLITTER)) conv_lost[t] = 1;
+                if (old_team == team && (old_type == CONVEYOR || old_type == SPLITTER)) { conv_lost[t] = 1; gone_conv.push_back(t); }
             }
         }
         if (bld_id[t] >= 0 && bld_team[t] == team && (bld_type[t] == CONVEYOR || bld_type[t] == SPLITTER)) conv_lost[t] = 0;
@@ -402,14 +425,18 @@ void ObsMemory::update(const Game& g, int actor) {
             if (it.key == uint32_t(TAG_CORE) && me.type == CORE && (core_alarm_now || spawned_now)) q.push_back(it);
         }
         bus_q[G_MYB] = q;
-        const uint32_t r6 = uint32_t(round & 63) << 17;
+        const uint32_t r3 = uint32_t(round & 7) << 27;
         if (is_builder) {
             const int t = me.y * W + me.x;
-            BusItem& it = want(G_MYB, 0, uint32_t(t) | (uint32_t(uint32_t(me.id) % 63u) << 11) | r6, false);
-            if (it.anchor >= 0 && cheb(it.anchor, t, W) >= 2) it.due = std::min(it.due, round);
+            const uint32_t tag = uint32_t(me.id) % 63u, msg = uint32_t(my_msg) & ((1u << MSG_BITS) - 1);
+            tag_msg[tag] = uint16_t(msg);
+            const BusItem* old = find(bus_q[G_MYB], 0);
+            const bool new_msg = old && ((old->word >> 17) & ((1u << MSG_BITS) - 1)) != msg;
+            BusItem& it = want(G_MYB, 0, uint32_t(t) | (tag << 11) | (msg << 17) | r3, false);
+            if ((it.anchor >= 0 && cheb(it.anchor, t, W) >= 2) || new_msg) it.due = std::min(it.due, round);
         }
         if (me.type == CORE && (core_alarm_now || spawned_now)) {
-            BusItem& it = want(G_MYB, TAG_CORE, uint32_t(me.y * W + me.x) | (uint32_t(TAG_CORE) << 11) | r6 | (core_alarm_now ? W_ALARM : 0u), false);
+            BusItem& it = want(G_MYB, TAG_CORE, uint32_t(me.y * W + me.x) | (uint32_t(TAG_CORE) << 11) | r3 | (core_alarm_now ? W_CORE_ALARM : 0u), false);
             it.due = std::min(it.due, round);       // every turn while there is something to say
         }
     }
@@ -442,6 +469,7 @@ void ObsMemory::update(const Game& g, int actor) {
     for (auto& [t, c] : gone_eatk) { const uint32_t key = uint32_t(t) | uint32_t(c) << 11 | W_REMOVE; want_x(G_EATK, key, key, true); keep_insert(G_EATK, key); }
     for (int t : gone_emine) { const uint32_t key = uint32_t(t) | uint32_t(EATK_MINE_CODE) << 11 | W_REMOVE; want_x(G_EATK, key, key, true); keep_insert(G_EATK, key); }
     for (auto& [t, c] : gone_mine) { const uint32_t key = uint32_t(t) | uint32_t(c) << 11 | W_REMOVE; want_x(G_MINE, key, key, true); keep_insert(G_MINE, key); }
+    for (int t : gone_conv) { const uint32_t key = uint32_t(t) | uint32_t(MINE_CONV_LOST) << 11 | W_REMOVE; want_x(G_MINE, key, key, true); keep_insert(G_MINE, key); }
     for (int grp : {G_ORE, G_EATK, G_MINE}) {
         auto& q = bus_q[grp];
         size_t o = 0;
@@ -457,7 +485,7 @@ void ObsMemory::update(const Game& g, int actor) {
             BusItem it = bq[i];
             bool delivered;
             if (grp == G_ORE) delivered = snap_ore[it.key & 0x7FF] >> ((it.key >> 11) & 1) & 1;
-            else if (grp == G_MYB || grp == G_EB) delivered = it.sent >= 0 && snap.count(uint32_t(grp) << 28 | it.sent_word);
+            else if (grp == G_MYB || grp == G_EB) delivered = it.sent >= 0 && snap.count(uint32_t(grp) << 28 | content_g(grp, it.sent_word));
             else delivered = snap.count(uint32_t(grp) << 28 | it.word);
             if (delivered) {
                 if (it.remove) continue;                                   // a delivered removal is done
@@ -514,7 +542,7 @@ void ObsMemory::next_reports(uint64_t unit_id, int round, std::vector<std::pair<
         }
         best->sent = round;
         best->sent_word = w;
-        uint32_t full = W_MARK | w | extra_bits();
+        uint32_t full = W_MARK | w | (grp == G_MYB ? 0u : extra_bits());
         if (grp == G_MYB && best->key == uint32_t(TAG_CORE) && spawned_now) { full |= W_SPAWN; spawned_now = false; }
         out.push_back({BUS_BASE[grp] + int(k % uint64_t(BUS_SIZE[grp])), full});
     }
@@ -951,8 +979,12 @@ void encode_actor(const Game& g, const ObsMemory& m, int actor,
                 ch[(size_t)C_NEED * cs + cell] = need[t];
             }
             ch[(size_t)C_ECORE * cs + cell] = ec[t];
-            if (m.bot_id[t] >= 0 && m.bot_team[t] == team && m.bot_msg[t])
-                for (int b = 0; b < MSG_BITS; b++) ch[(size_t)(C_MSG + b) * cs + cell] = (m.bot_msg[t] >> b) & 1;
+            if (m.bot_id[t] >= 0 && m.bot_team[t] == team) {     // our builder: its intention (by tag)
+                const int bid = m.bot_id[t];
+                const int tag = (bid & (1 << 28)) ? (bid & 63) : int(uint32_t(bid) % 63u);
+                const uint16_t msg = m.tag_msg[tag];
+                for (int b = 0; b < MSG_BITS; b++) ch[(size_t)(C_MSG + b) * cs + cell] = (msg >> b) & 1;
+            }
         }
 
     // scalars

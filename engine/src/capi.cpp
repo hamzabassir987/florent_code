@@ -96,6 +96,8 @@ void* fe_obs_new(Game* g, int team) {
 }
 void fe_obs_free(void* p) { delete reinterpret_cast<fe::ObsMemory*>(p); }
 void fe_obs_update(void* p, Game* g, int actor) { reinterpret_cast<fe::ObsMemory*>(p)->update(*g, actor); }
+// a builder's current intention (MSG_BITS bits; the policy's intention head)
+void fe_obs_set_msg(void* p, int msg) { reinterpret_cast<fe::ObsMemory*>(p)->my_msg = uint16_t(msg); }
 // report bus (parity tests): merge a 16-value store snapshot; the report to post (0: none)
 void fe_obs_merge(void* p, const long long* store16, int round) {
     int64_t s[16]; for (int i = 0; i < 16; i++) s[i] = store16[i];

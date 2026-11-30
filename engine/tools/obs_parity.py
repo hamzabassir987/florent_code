@@ -265,6 +265,10 @@ def run_game(L, map_path, seed, rounds, rng, stats):
                 rnd = L.fe_round(g)
                 L.fe_obs_merge(cpp_mem[a], (ctypes.c_longlong * 16)(*snap), rnd)
                 py_mem[a].merge_store(snap, rnd)
+                if typ == 0 and (rnd + aid) % E.MSG_PERIOD == 0:   # a builder picks an intention (random here)
+                    msg = rng.randrange(1 << E.MSG_BITS)
+                    L.fe_obs_set_msg(cpp_mem[a], msg)
+                    py_mem[a].my_msg = msg
                 L.fe_obs_update(cpp_mem[a], g, a)
                 py_mem[a].update(ad)
                 cs, cw = (ctypes.c_int * 8)(), (ctypes.c_longlong * 8)()
@@ -303,6 +307,10 @@ def run_game(L, map_path, seed, rounds, rng, stats):
                 for k in range(E.NAV_TARGETS):
                     if psc[E.S_NAV + 5 * k] < 255:
                         stats["nav%d" % k] = stats.get("nav%d" % k, 0) + 1
+                if any(pch[E.C_MSG * P2:(E.C_MSG + E.MSG_BITS) * P2]):
+                    stats["msg_enc"] = stats.get("msg_enc", 0) + 1
+                if any(py_mem[a].conv_lost):
+                    stats["convlost_mem"] = stats.get("convlost_mem", 0) + 1
                 if psc[E.S_ECON + 1]:
                     stats["econ_connected"] = stats.get("econ_connected", 0) + 1
                 hb = E.C_HIT * E.PATCH * E.PATCH
@@ -581,8 +589,8 @@ def main():
     print(f"visit-history checks: {stats['visit_checks']}")
     print(f"encodings with a planned conveyor path: {stats.get('path_encodings', 0)}")
     print("v2 inputs (encodings showing): route to build %d, built %d, broken %d; conveyors needed %d; enemy core known %d, candidates %d; "
-          "nav ore %d core %d enemy core %d; connected harvesters %d" % tuple(stats.get(k, 0) for k in (
-              "route_todo", "route_built", "route_broken", "need_enc", "ecore_known_enc", "ecore_cand_enc", "nav0", "nav1", "nav2", "econ_connected")))
+          "nav ore %d core %d enemy core %d; connected harvesters %d; teammates' intentions %d; memories with a lost conveyor %d" % tuple(stats.get(k, 0) for k in (
+              "route_todo", "route_built", "route_broken", "need_enc", "ecore_known_enc", "ecore_cand_enc", "nav0", "nav1", "nav2", "econ_connected", "msg_enc", "convlost_mem")))
     print(f"encodings showing a recent hit (C_HIT < {E.HIT_CAP}): {stats.get('hit_encodings', 0)}")
     print(f"encodings showing a known hidden enemy mine (C_MINE): {stats.get('mine_encodings', 0)}")
     print(f"team reports posted: {stats.get('reports', 0)} (with the spawn bit: {stats.get('spawn_bits', 0)})")

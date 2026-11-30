@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include <array>
+
 #include "fengine.hpp"
 
 namespace fe {
@@ -107,7 +109,7 @@ enum BusGroup { G_MYB = 0,    // slots 0..3: our builders' positions (+ the core
                 G_EB,         // slots 4..5: enemy builder sightings (with the round)
                 G_ORE,        // slots 6..9: ore clusters
                 G_EATK,       // slots 10..13: enemy attacking buildings (core, gunner, sentinel, launcher, spike)
-                G_MINE };     // slots 14..15: our buildings (launcher, spike, gunner, sentinel, mine, harvester)
+                G_MINE };     // slots 14..15: our buildings (launcher, spike, gunner, sentinel, mine, harvester; code 6: a conveyor / splitter died)
 constexpr int BUS_BASE[BUS_GROUPS] = {0, 4, 6, 10, 14}, BUS_SIZE[BUS_GROUPS] = {4, 2, 4, 4, 2};
 
 // per-unit fog memory (one instance per unit)
@@ -135,9 +137,10 @@ struct ObsMemory {
     // our conveyor / splitter seen gone (or reported dead) on a tile; cleared when
     // one of ours is seen there again
     std::vector<uint8_t> conv_lost;
-    // our builders' intentions at their remembered positions (bus), and this
-    // unit's own current intention (builders)
-    std::vector<uint16_t> bot_msg;
+    // our builders' intentions by tag (id % 63), from their position posts
+    // (bus G_MYB), and this unit's own current intention (builders; set by the
+    // policy every MSG_PERIOD rounds, see heads)
+    std::array<uint16_t, 64> tag_msg{};
     uint16_t my_msg = 0;
 
     // ---- team report bus (the 16-slot team store; docs/team-memory.md).

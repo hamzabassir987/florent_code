@@ -127,6 +127,18 @@ def _content(w):
     return w & ~(W_MARK | W_SPAWN | (3 << 28))
 
 
+# G_MYB words carry no symmetry bits: tile 0..10, tag 11..16, intention 17..26
+# (the core's status, tag 63: bit 17 = under attack), round % 8 27..29
+W_CORE_ALARM = 1 << 17
+MYB_TTL = 7             # own builders' posts are forgotten after this many rounds
+MINE_CONV_LOST = 6      # G_MINE code 6: one of our conveyors / splitters died (removal only)
+MSG_MASK = (1 << 10) - 1
+
+
+def _content_g(grp, w):
+    return (w & ~(W_MARK | W_SPAWN)) if grp == G_MYB else _content(w)
+
+
 def _cheb(a, b, W):
     return max(abs(a % W - b % W), abs(a // W - b // W))
 
@@ -161,7 +173,8 @@ class ObsMemory:
         self.hit_round = [-1] * n
         self.emine = [0] * n   # known hidden enemy mines (as ObsMemory::emine in C++)
         self.conv_lost = [0] * n   # our conveyor / splitter died here (as C++)
-        self.bot_msg = [0] * n     # our builders' intentions at their remembered positions
+        self.gone_conv = []
+        self.tag_msg = [0] * 64    # our builders' intentions by tag (id % 63), from their position posts
         self.my_msg = 0
         self._plan_sig, self._plan = None, None   # plan_paths cache
         self._route_sig, self._route = None, None # route_info cache (plan, src, miss, harvesters)
@@ -319,22 +332,30 @@ class ObsMemory:
             grp, t = SLOT_GROUP[i], v & 0x7FF
             if t >= n:
                 continue
-            ss = (v >> 28) & 3
-            if ss and self.sym < 0 and (self.sym_alive >> (ss - 1)) & 1:
-                self.sym_alive = 1 << (ss - 1)
+            if grp != G_MYB:
+                ss = (v >> 28) & 3
+                if ss and self.sym < 0 and (self.sym_alive >> (ss - 1)) & 1:
+                    self.sym_alive = 1 << (ss - 1)
             if v & W_SPAWN:
                 self.snap_spawn = True
-            self.snap.add((grp << 28) | _content(v))
-            if grp == G_MYB or grp == G_EB:
+            self.snap.add((grp << 28) | _content_g(grp, v))
+            if grp == G_MYB:
                 tag = (v >> 11) & 63
-                rr = rnd - ((rnd - ((v >> 17) & 63)) & 63)
-                if grp == G_MYB and tag == TAG_CORE:
-                    if v & W_ALARM:
+                rr = rnd - ((rnd - ((v >> 27) & 7)) & 7)
+                if tag == TAG_CORE:
+                    if v & W_CORE_ALARM:
                         self.core_alarm_round = max(self.core_alarm_round, rr)
                     continue
+                if rnd - rr > MYB_TTL:
+                    continue
+                self.tag_msg[tag] = (v >> 17) & MSG_MASK
+                self._place_reported_bot(team, tag, t, rr)
+            elif grp == G_EB:
+                tag = (v >> 11) & 63
+                rr = rnd - ((rnd - ((v >> 17) & 63)) & 63)
                 if rnd - rr > ENEMY_BOT_TTL:
                     continue
-                self._place_reported_bot(team if grp == G_MYB else enemy, tag, t, rr)
+                self._place_reported_bot(enemy, tag, t, rr)
             elif grp == G_ORE:
                 kind, x, y = (v >> 11) & 1, t % W, t // W
                 bits = (v >> 12) & 0x7FFF
@@ -355,6 +376,13 @@ class ObsMemory:
                 if eatk and code == EATK_MINE_CODE:   # a reported hidden mine
                     self.emine[t] = 0 if v & W_REMOVE else 1
                     continue
+                if not eatk and code == MINE_CONV_LOST:   # one of our conveyors died
+                    if v & W_REMOVE:
+                        self.conv_lost[t] = 1
+                        if self.bld_id[t] >= 0 and self.bld_team[t] == team and self.bld_type[t] in (CONVEYOR, SPLITTER):
+                            self.bld_id[t] = self.bld_type[t] = self.bld_team[t] = -1
+                            self.bld_dir[t] = self.bld_hp[t] = -1
+                    continue
                 if code >= (5 if eatk else 6):
                     continue
                 typ = (EATK_TYPES if eatk else MINE_TYPES)[code]
@@ -370,7 +398,7 @@ class ObsMemory:
                     self.learn_passable(t)
         for idx in range(128):
             t = self.rep_bot_tile[idx]
-            if t < 0 or rnd - self.rep_bot_round[idx] <= ENEMY_BOT_TTL:
+            if t < 0 or rnd - self.rep_bot_round[idx] <= (MYB_TTL if 64 * team <= idx < 64 * (team + 1) else ENEMY_BOT_TTL):
                 continue
             if self.bot_id[t] == ((1 << 28) | idx):
                 self._clear_bot(t)
@@ -404,16 +432,21 @@ class ObsMemory:
             return it
 
         r6 = (rnd & 63) << 17
+        r3 = (rnd & 7) << 27
         core_status = typ == CORE and (self.core_alarm_now or self.spawned_now)
         self.bus_q[G_MYB] = [it for it in self.bus_q[G_MYB]
                              if (it.key == 0 and self.is_builder) or (it.key == TAG_CORE and core_status)]
         if self.is_builder:
             t = ay * W + ax
-            it = want(G_MYB, 0, t | ((uid % 63) << 11) | r6, False)
-            if it.anchor >= 0 and _cheb(it.anchor, t, W) >= 2:
+            tag, msg = uid % 63, self.my_msg & MSG_MASK
+            self.tag_msg[tag] = msg
+            old = next((x for x in self.bus_q[G_MYB] if x.key == 0), None)
+            new_msg = old is not None and ((old.word >> 17) & MSG_MASK) != msg
+            it = want(G_MYB, 0, t | (tag << 11) | (msg << 17) | r3, False)
+            if (it.anchor >= 0 and _cheb(it.anchor, t, W) >= 2) or new_msg:
                 it.due = min(it.due, rnd)
         if core_status:
-            it = want(G_MYB, TAG_CORE, (ay * W + ax) | (TAG_CORE << 11) | r6 | (W_ALARM if self.core_alarm_now else 0), False)
+            it = want(G_MYB, TAG_CORE, (ay * W + ax) | (TAG_CORE << 11) | r3 | (W_CORE_ALARM if self.core_alarm_now else 0), False)
             it.due = min(it.due, rnd)
         tags = set(tag for _, tag in enemy_bots)
         self.bus_q[G_EB] = [it for it in self.bus_q[G_EB] if it.key in tags]
@@ -460,6 +493,11 @@ class ObsMemory:
             key = t | (c << 11) | W_REMOVE
             want(G_MINE, key, key, True)
             keep[G_MINE].add(key)
+        for t in self.gone_conv:
+            key = t | (MINE_CONV_LOST << 11) | W_REMOVE
+            want(G_MINE, key, key, True)
+            keep[G_MINE].add(key)
+        self.gone_conv = []
         for grp in (G_ORE, G_EATK, G_MINE):
             self.bus_q[grp] = [it for it in self.bus_q[grp] if it.key in keep[grp] or it.remove]
         # delivery checks against this turn's snapshot
@@ -469,7 +507,7 @@ class ObsMemory:
                 if grp == G_ORE:
                     delivered = bool((self.snap_ore[it.key & 0x7FF] >> ((it.key >> 11) & 1)) & 1)
                 elif grp <= G_EB:
-                    delivered = it.sent >= 0 and ((grp << 28) | it.sent_word) in self.snap
+                    delivered = it.sent >= 0 and ((grp << 28) | _content_g(grp, it.sent_word)) in self.snap
                 else:
                     delivered = ((grp << 28) | it.word) in self.snap
                 if delivered:
@@ -523,7 +561,7 @@ class ObsMemory:
                     if xx < W and yy < H and self.terrain[yy * W + xx] == ore:
                         w |= 1 << (11 + c)
             best.sent, best.sent_word = rnd, w
-            full = W_MARK | w | self.extra_bits()
+            full = W_MARK | w | (0 if grp == G_MYB else self.extra_bits())
             if grp == G_MYB and best.key == TAG_CORE and self.spawned_now:
                 full |= W_SPAWN
                 self.spawned_now = False
@@ -583,6 +621,7 @@ class ObsMemory:
                         gone_mine.append((t, MINE_TYPES.index(old_type)))
                     if old_team == team and old_type in (CONVEYOR, SPLITTER):
                         self.conv_lost[t] = 1
+                        self.gone_conv.append(t)
             if self.bld_id[t] >= 0 and self.bld_team[t] == team and self.bld_type[t] in (CONVEYOR, SPLITTER):
                 self.conv_lost[t] = 0
         # hidden enemy mines: the attack probe (as in C++, see emine in obs.hpp); a
@@ -993,7 +1032,7 @@ class ObsMemory:
         # planned paths, route state, conveyors needed (builders); enemy core; intentions
         plan, route, need, harv, conn, broken = self.route_info()
         ec, ec_known = self.enemy_core_tiles()
-        bmsg = self.bot_msg
+        tag_msg = self.tag_msg
         for dy in range(-HALF, HALF + 1):
             y = ay + dy
             if not 0 <= y < H:
@@ -1012,8 +1051,9 @@ class ObsMemory:
                         ch[C_NEED * cs + cell] = need[t]
                 if t in ec:
                     ch[C_ECORE * cs + cell] = ec[t]
-                if bmsg[t] and bot_id[t] >= 0 and bot_team[t] == team:
-                    m = bmsg[t]
+                bi = bot_id[t]
+                if bi >= 0 and bot_team[t] == team:     # our builder: its intention (by tag)
+                    m = tag_msg[(bi & 63) if bi & (1 << 28) else bi % 63]
                     for b in range(MSG_BITS):
                         if (m >> b) & 1:
                             ch[(C_MSG + b) * cs + cell] = 1
