@@ -139,7 +139,9 @@ constexpr int NUM_KINDS = 11;
 // ===========================================================================
 struct EndStat {
     std::string kind;              // map: file stem, or gen_g<gap>[_pit]; + _ore<r> with ore_radius
-    int rounds = 0, winner = -1;
+    int rounds = 0, winner = -1;   // rounds: the game round it ended at
+    int start = 0;                 // the round its window started at (a saved-state start: > 0)
+    int ti_start[2] = {0, 0};      // Ti collected per team when the window started
     std::string cond;
     int ti_col[2] = {0, 0}, vo_col[2] = {0, 0}, harv[2] = {0, 0}, units[2] = {0, 0};
 };
@@ -276,6 +278,7 @@ struct Slot {
     bool snap_ok = false;                            // new games of this slot may start from a saved state
     bool fresh = true;                               // this slot always restarts at round 0 (fresh_share)
     float phi_prev = 0.f;                            // Ti-collected potential at this round's start (ti_shaping)
+    int ti_start[2] = {0, 0};                        // Ti collected per team when the running game's window started
     uint64_t uid = 0;                                // the running game's id (slot << 40 | count)
     uint64_t games_started = 0;
     std::deque<std::pair<std::pair<uint64_t, int>, std::shared_ptr<const Match>>> ring;   // ((game id, round), state) every snap_every rounds
@@ -395,6 +398,7 @@ static void start_game(Slot& s, const Setup& S) {
         s.started = true; s.in_round = false; s.done = false;
         s.segs.push_back(Segment());
         event_baseline(s);
+        for (int t = 0; t < 2; t++) s.ti_start[t] = s.m.game.teams[t].ti_collected;
         return;
     }
     s.m = Match();
@@ -427,6 +431,7 @@ static void start_game(Slot& s, const Setup& S) {
     s.started = true; s.in_round = false; s.done = false;
     s.segs.push_back(Segment());
     event_baseline(s);
+    for (int t = 0; t < 2; t++) s.ti_start[t] = s.m.game.teams[t].ti_collected;
 }
 
 // Advance one game until its next unit needs a forward, the stretch ends
@@ -439,6 +444,8 @@ static void advance(Slot& s, const Setup& S, int stretch, bool restart, bool tra
                 s.segs.back().terminal = true;
                 s.ended.push_back(end_stat(s.m.game));
                 s.ended.back().kind = s.kind;
+                s.ended.back().start = s.m.win_start;
+                s.ended.back().ti_start[0] = s.ti_start[0]; s.ended.back().ti_start[1] = s.ti_start[1];
                 if (!restart) { s.done = true; return; }
                 start_game(s, S);
             }
@@ -2197,7 +2204,7 @@ int main(int argc, char** argv) {
         double mean_rounds = 0; int ended_a = 0, draws = 0;
         std::map<std::string, int> by_cond;
         for (auto& e : ended) {
-            mean_rounds += e.rounds; by_cond[e.cond]++;
+            mean_rounds += e.rounds - e.start; by_cond[e.cond]++;
             if (e.cond == "coinflip") draws++; else ended_a += e.winner == 0;
         }
         if (!ended.empty()) mean_rounds /= ended.size();
@@ -2248,8 +2255,10 @@ int main(int argc, char** argv) {
         }
         if (!ended.empty()) {
             double ti[2] = {0, 0}, hv[2] = {0, 0};
-            for (auto& e : ended) for (int t = 0; t < 2; t++) { ti[t] += e.ti_col[t]; hv[t] += e.harv[t]; }
-            o << "  " << lfmt::label("ended") << ended.size() << " games   rounds " << std::fixed << std::setprecision(0) << mean_rounds
+            long from_saved = 0;
+            for (auto& e : ended) { from_saved += e.start > 0; for (int t = 0; t < 2; t++) { ti[t] += e.ti_col[t] - e.ti_start[t]; hv[t] += e.harv[t]; } }
+            o << "  " << lfmt::label("ended") << ended.size() << " games (" << from_saved << " from saved states)   rounds played "
+              << std::fixed << std::setprecision(0) << mean_rounds
               << "   A wins " << lfmt::ratio(ended_a, long(ended.size())) << "   draws (coin flip) " << draws
               << "   Ti collected A " << ti[0] / ended.size() << "  B " << ti[1] / ended.size()
               << "   harvesters A " << std::setprecision(1) << hv[0] / ended.size() << "  B " << hv[1] / ended.size() << std::defaultfloat << "\n";
