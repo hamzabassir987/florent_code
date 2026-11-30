@@ -199,7 +199,7 @@ static const char* CP_NAMES[CP_N] = {"observe", "encode", "pack", "targets+plan"
 #define CPA(slot, k, t0)
 #endif
 // ---- start-state curriculum: saved mid-game states (entropy_file snap_*).
-// kind 0: event states, 1: critic-swing states. Each is started snap_repeat
+// kind 0: event states, 1: critic-swing states, 2: random states. Each is started snap_repeat
 // times (the copies diverge through their own action sampling), then dropped;
 // the oldest go first when the memory budget (snap_mb) is exceeded.
 struct Snap {
@@ -207,31 +207,35 @@ struct Snap {
     int kind = 0, uses = 0;
     size_t bytes = 0;
     std::string label;             // games.csv kind of the game it came from + what triggered it
+    std::string base;              // the map kind of the game it came from (no snapshot prefixes)
 };
 struct SnapBuffer {
     std::mutex mu;
-    std::deque<Snap> q[2];
+    std::deque<Snap> q[3];
     size_t bytes = 0, cap = 0;
-    long added[2] = {0, 0}, started[2] = {0, 0}, dropped = 0;
+    int repeat = 1;                // uses of each saved state (snap_repeat)
+    long added[3] = {0, 0, 0}, started[3] = {0, 0, 0}, dropped = 0;
     void add(Snap&& sn) {
         std::lock_guard<std::mutex> lk(mu);
+        sn.uses = repeat;
         bytes += sn.bytes; added[sn.kind]++;
         q[sn.kind].push_back(std::move(sn));
         trim();
     }
     void trim() {                  // oldest first, alternating kinds from the larger queue
-        while (bytes > cap && (!q[0].empty() || !q[1].empty())) {
-            auto& d = q[0].size() >= q[1].size() ? q[0] : q[1];
+        while (bytes > cap && (!q[0].empty() || !q[1].empty() || !q[2].empty())) {
+            int big = 0; for (int k = 1; k < 3; k++) if (q[k].size() > q[big].size()) big = k;
+            auto& d = q[big];
             bytes -= d.front().bytes; d.pop_front(); dropped++;
         }
     }
     // one use of a random saved state of this kind (false: none)
-    bool take(int kind, std::mt19937_64& rng, std::shared_ptr<const Match>& m, std::string& label) {
+    bool take(int kind, std::mt19937_64& rng, std::shared_ptr<const Match>& m, std::string& label, std::string* base = nullptr) {
         std::lock_guard<std::mutex> lk(mu);
         auto& d = q[kind];
         if (d.empty()) return false;
         const size_t i = rng() % d.size();
-        m = d[i].m; label = d[i].label; started[kind]++;
+        m = d[i].m; label = d[i].label; if (base) *base = d[i].base; started[kind]++;
         if (--d[i].uses <= 0) { bytes -= d[i].bytes; d.erase(d.begin() + long(i)); }
         return true;
     }
@@ -267,8 +271,11 @@ struct Slot {
     std::vector<ActionLine>* log = nullptr;
     std::string map_path; uint64_t seed = 0;
     std::string kind;                                // for games.csv (see EndStat::kind)
+    std::string base_kind;                           // the map kind (a snapshot game: of the game its state came from)
     // start-state curriculum (training games only)
     bool snap_ok = false;                            // new games of this slot may start from a saved state
+    bool fresh = true;                               // this slot always restarts at round 0 (fresh_share)
+    float phi_prev = 0.f;                            // Ti-collected potential at this round's start (ti_shaping)
     uint64_t uid = 0;                                // the running game's id (slot << 40 | count)
     uint64_t games_started = 0;
     std::deque<std::pair<std::pair<uint64_t, int>, std::shared_ptr<const Match>>> ring;   // ((game id, round), state) every snap_every rounds
@@ -355,22 +362,28 @@ static void check_events(Slot& s) {
     Snap sn;
     sn.m = std::make_shared<const Match>(s.m.snapshot());
     sn.kind = 0; sn.bytes = sn.m->approx_bytes();
-    sn.label = std::string(why) + "_" + s.kind;
+    sn.label = std::string(why); sn.base = s.base_kind;
     s.snap_new.push_back(std::move(sn));
 }
 
 static bool start_from_snapshot(Slot& s, const Setup& S) {
     if (!s.snap_ok) return false;
     const float u = std::uniform_real_distribution<float>(0.f, 1.f)(s.rng);
-    const int kind = u < S.K->snap_event ? 0 : u < S.K->snap_event + S.K->snap_swing ? 1 : -1;
+    // fresh slots: only the (older) event / swing shares; the others: event, swing, else random
+    int kind = u < S.K->snap_event ? 0 : u < S.K->snap_event + S.K->snap_swing ? 1 : (s.fresh ? -1 : 2);
     if (kind < 0) return false;
-    std::shared_ptr<const Match> sm; std::string label;
-    if (!g_snaps.take(kind, s.rng, sm, label)) return false;
-    if (sm->game.round + 1 >= S.K->game_rounds) return false;   // nothing left to play under the current game length
-    s.m = sm->snapshot();
-    s.m.game.max_turns = S.K->game_rounds;
+    std::shared_ptr<const Match> sm; std::string label, base;
+    if (!g_snaps.take(kind, s.rng, sm, label, &base) && (s.fresh || kind == 2 || !g_snaps.take(kind = 2, s.rng, sm, label, &base))) return false;
+    s.base_kind = base;
+    if (S.K->snap_mirror) {
+        const int side = int(s.rng() & 1);
+        s.m = sm->mirrored(side, (s.rng() & 1) != 0);
+        label += side ? "_mB" : "_mA";
+    } else s.m = sm->snapshot();
+    s.m.win_start = s.m.game.round;                       // a window of game_rounds from here
+    s.m.game.max_turns = s.m.game.round + S.K->game_rounds;
     s.map_path = sm->map_path; s.seed = sm->seed;
-    s.kind = (kind == 0 ? "snapev_" : "snapsw_") + label;
+    s.kind = (kind == 0 ? "snapev_" : kind == 1 ? "snapsw_" : "snaprd_") + label + "_" + base;
     return true;
 }
 
@@ -404,9 +417,11 @@ static void start_game(Slot& s, const Setup& S) {
     const uint64_t ore_seed = s.rng();
     const int ore_r = pick_ore_radius(*S.K, ore_seed);
     if (ore_r >= 0) s.kind += "_ore" + std::to_string(ore_r);
+    s.base_kind = s.kind;
     s.m.reset();
     s.m.game.round = s.start_round;
     s.start_round = 0;              // staggered once (the games of iteration 0); every restart starts at round 0
+    s.m.win_start = 0;
     s.m.game.max_turns = S.K->game_rounds;
     s.m.game.limit_ore(ore_r, ore_seed);
     s.started = true; s.in_round = false; s.done = false;
@@ -438,6 +453,20 @@ static void advance(Slot& s, const Setup& S, int stretch, bool restart, bool tra
                 cr.seg = int(s.segs.size()) - 1; cr.rnd = int(sg.rounds.size()); cr.boot = false;
                 sg.rounds.push_back(RoundE());
                 sg.rounds.back().gr = s.m.game.round; sg.rounds.back().uid = s.uid;
+                {
+                    const auto& T = s.m.game.teams;
+                    s.phi_prev = float(T[0].ti_collected - T[1].ti_collected) / 1000.f;
+                }
+                // random states for the restarts (round 0 excluded; the next window must fit in 1000 rounds)
+                if (s.snap_ok && S.K->snap_random_p > 0.f && s.m.game.round > s.m.win_start
+                    && s.m.game.round % S.K->snap_every == 0 && s.m.game.round + S.K->game_rounds <= fe::MAX_TURNS
+                    && u01(s.rng) < S.K->snap_random_p) {
+                    Snap sn;
+                    sn.m = std::make_shared<const Match>(s.m.snapshot());
+                    sn.kind = 2; sn.bytes = sn.m->approx_bytes();
+                    sn.label = "r" + std::to_string(s.m.game.round); sn.base = s.base_kind;
+                    s.snap_new.push_back(std::move(sn));
+                }
                 if (u01(s.rng) < S.value_keep) { sg.rounds.back().keep = -2; cr.keep = true; }
                 if (s.snap_ok && S.K->snap_swing > 0.f && s.m.game.round % S.K->snap_every == 0) {
                     // swing detection needs the state swing_lookback rounds before a swing
@@ -508,6 +537,11 @@ static void advance(Slot& s, const Setup& S, int stretch, bool restart, bool tra
             re.terminal = m.game.over;
             // a coin-flip finish is a draw in training: reward 0 for both teams
             if (m.game.over && m.game.win_condition != "coinflip") re.reward = float(m.terminal_reward(0));
+            if (S.K->ti_shaping > 0.f) {                     // potential-based: gamma * phi' - phi (phi' = 0 at the end)
+                const auto& T = m.game.teams;
+                const float phi = m.game.over ? 0.f : float(T[0].ti_collected - T[1].ti_collected) / 1000.f;
+                re.reward += S.K->ti_shaping * (GAMMA * phi - s.phi_prev);
+            }
             if (s.snap_ok && S.K->snap_event > 0.f && !m.game.over) check_events(s);
         }
     }
@@ -1677,7 +1711,7 @@ int main(int argc, char** argv) {
         K.lr = INITIAL_LR + (FINAL_LR - INITIAL_LR) * progress;
         read_entropy_file(KNOB_PATH, K);
         for (auto* o : {&opt_pol, &opt_val}) o->set_lr(K.lr);
-        for (auto& s : slots) if (s.started) s.m.game.max_turns = K.game_rounds;   // running games too
+        for (auto& s : slots) if (s.started) s.m.game.max_turns = s.m.win_start + K.game_rounds;   // running games too
         const int EPOCHS = K.epochs;
 
         // ---- rollout
@@ -1688,6 +1722,7 @@ int main(int argc, char** argv) {
             std::fill(std::begin(s.tried), std::end(s.tried), 0L); std::fill(std::begin(s.refused), std::end(s.refused), 0L);
             s.greedy = false; s.record = true; s.log = nullptr; s.net_of[0] = s.net_of[1] = 0;
             s.snap_ok = true;
+            s.fresh = i < int(std::lround(double(G) * K.fresh_share));
             if (K.full_games) {                     // a fresh game from round 0, played to its end
                 s.start_round = 0;
                 start_game(s, S);
@@ -1710,9 +1745,10 @@ int main(int argc, char** argv) {
         if (K.full_games) for (auto& s : slots) s.started = false;   // switching back: start staggered games
         // ---- start-state curriculum: new event states, then critic swings
         g_snaps.cap = size_t(K.snap_mb) << 20;
-        long snap_ev_new = 0, snap_sw_new = 0;
+        g_snaps.repeat = K.snap_repeat;
+        long snap_ev_new = 0, snap_sw_new = 0, snap_rd_new = 0;
         for (auto& s : slots) {
-            for (auto& sn : s.snap_new) { g_snaps.add(std::move(sn)); snap_ev_new++; }
+            for (auto& sn : s.snap_new) { (sn.kind == 2 ? snap_rd_new : snap_ev_new)++; g_snaps.add(std::move(sn)); }
             s.snap_new.clear();
             if (K.snap_swing <= 0.f) { s.ring.clear(); continue; }
             for (auto& sg : s.segs)
@@ -1732,14 +1768,15 @@ int main(int argc, char** argv) {
                     if (!best || best_r < target - K.snap_every) continue;
                     s.swing_last = re.gr;
                     Snap sn; sn.m = *best; sn.kind = 1; sn.bytes = sn.m->approx_bytes();
-                    sn.label = "r" + std::to_string(best_r) + "_dv" + std::to_string(int(std::lround(100 * (re.value - old.second))));
+                    sn.label = "r" + std::to_string(best_r) + "_dv" + std::to_string(int(std::lround(100 * (re.value - old.second)))); sn.base = s.base_kind;
                     g_snaps.add(std::move(sn)); snap_sw_new++;
                 }
         }
-        if (K.snap_event > 0.f || K.snap_swing > 0.f)
-            std::cout << "  " << lfmt::label("snapshots") << "new " << snap_ev_new << " event / " << snap_sw_new << " swing   saved "
-                      << g_snaps.count(0) << " / " << g_snaps.count(1) << " (" << (g_snaps.bytes >> 20) << " of " << K.snap_mb << " MB)   started (all runs) "
-                      << g_snaps.started[0] << " / " << g_snaps.started[1] << "   dropped " << g_snaps.dropped << std::endl;
+        if (K.snap_event > 0.f || K.snap_swing > 0.f || K.snap_random_p > 0.f)
+            std::cout << "  " << lfmt::label("snapshots") << "new " << snap_ev_new << " event / " << snap_sw_new << " swing / " << snap_rd_new
+                      << " random   saved " << g_snaps.count(0) << " / " << g_snaps.count(1) << " / " << g_snaps.count(2) << " ("
+                      << (g_snaps.bytes >> 20) << " of " << K.snap_mb << " MB)   started (all runs) "
+                      << g_snaps.started[0] << " / " << g_snaps.started[1] << " / " << g_snaps.started[2] << "   dropped " << g_snaps.dropped << std::endl;
         if (g_store.skipped > 0) {
             // the store filled up: record a smaller share from the next rollout on, so
             // what is recorded is spread over the whole rollout (not only its start)

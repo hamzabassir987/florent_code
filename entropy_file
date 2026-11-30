@@ -12,7 +12,7 @@ lr 0.0002
 epochs 1
 
 # game_rounds: rounds a training game lasts (1-1000), then decided like round 1000.
-game_rounds 400
+game_rounds 200
 
 # ore_radius: >= 0 moves all ore to random tiles within this distance of each core
 # (mirrored, same Ti/Vo counts); -1 keeps the map's ore. Applies to games started afterwards.
@@ -69,11 +69,25 @@ launcher_dest      0.006
 #   snap_mb: memory for the saved states (~0.5 MB each; oldest dropped first).
 #     Swing detection also keeps a state every snap_every rounds of every game
 #     (~1 GB for 200 games at snap_every 20)
-snap_event 0.2
-snap_swing 0.2
-snap_repeat 8
+snap_event 0
+snap_swing 0
+snap_repeat 1
 swing_threshold 0.4
 swing_window 10
 swing_lookback 30
 snap_every 20
 snap_mb 2000
+
+# 200-round windows (game_rounds above): the actor sees the round since its
+# window started and the rounds left (the bot holds 0 until round 800, then
+# counts the last 200). fresh_share of the game slots always restart at round 0;
+# the others restart from a random saved state (captured from training games:
+# probability snap_random_p every snap_every rounds), mirrored so both sides
+# start even (one side's units and resources cloned onto the other).
+fresh_share 0.25
+snap_random_p 0.25
+snap_mirror 1
+# reward shaping: ti_shaping * (gamma * phi' - phi) per round with
+# phi = (Ti collected by A - by B) / 1000; potential-based (does not change
+# which strategy is best), 0 = off
+ti_shaping 0.5

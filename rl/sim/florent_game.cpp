@@ -1,10 +1,24 @@
 #include "florent_game.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 namespace florent_rl {
 bool Match::load(const std::string& p,uint64_t s){ map_path=p; seed=s; return game.load_map(p); }
 bool Match::load_bytes(const std::string& b,uint64_t s){ map_path="(generated)"; seed=s; return game.load_map_bytes(reinterpret_cast<const uint8_t*>(b.data()), b.size()); }
 void Match::reset(){ game.reset(seed); memories.clear(); critic_round=-1; }
 std::vector<int> Match::acting_units() const { return game.turn_order(); }
-bool Match::round_critic(){ if(critic_round==game.round) return false; fe::encode_critic(game,critic_channels,critic_scalars); critic_round=game.round; return true; }
+bool Match::round_critic(){
+    if(critic_round==game.round) return false;
+    fe::encode_critic(game,critic_channels,critic_scalars);
+    critic_scalars[0] = game.round - win_start;     // window round (rounds left: max_turns - round)
+    critic_round=game.round; return true;
+}
+// the window clock over the encoder's raw round
+static void window_clock(const fe::Game& g, int win_start, int32_t* sc) {
+    sc[9] = g.round - win_start;
+    sc[fe::S_CLOCK] = std::max(0, g.max_turns - g.round);
+}
 int Match::terminal_reward(int team) const { if(!game.over || game.winner<0) return 0; return game.winner==team ? 1 : -1; }
 int Match::act(int entity,const Candidate& c){
     const int r = apply_candidate(game,entity,c);
@@ -26,11 +40,13 @@ void Match::observe(int entity) {
 void Match::encode_only(int entity, std::vector<float>& out) {
     auto& mem=memories.at(entity);
     std::vector<int32_t> ch, sc; fe::encode_actor(game, mem, entity, ch, sc);
+    window_clock(game, win_start, sc.data());
     out.resize(ch.size()+sc.size()); for(size_t i=0;i<ch.size();++i) out[i]=static_cast<float>(ch[i]);
     for(size_t i=0;i<sc.size();++i) out[ch.size()+i]=static_cast<float>(sc[i]);
 }
 long Match::encode_compact(int entity, uint8_t* sp, int16_t* sc) {
     fe::encode_actor(game, memories.at(entity), entity, enc_ch, enc_sc);
+    window_clock(game, win_start, enc_sc.data());
     // branch-free (vectorized): clamp to 0..255, count the values outside
     const int32_t* c = enc_ch.data();
     int32_t oob32 = 0;
@@ -50,13 +66,14 @@ void Match::actor_observation(int entity, std::vector<float>& out) {
     if (!memories.count(entity)) { fe::ObsMemory m; m.init(game, game.ents[entity].team); memories.emplace(entity, std::move(m)); }
     auto& mem=memories.at(entity); mem.update(game, entity);
     std::vector<int32_t> ch, sc; fe::encode_actor(game, mem, entity, ch, sc);
+    window_clock(game, win_start, sc.data());
     out.resize(ch.size()+sc.size()); for(size_t i=0;i<ch.size();++i) out[i]=static_cast<float>(ch[i]);
     for(size_t i=0;i<sc.size();++i) out[ch.size()+i]=static_cast<float>(sc[i]);
 }
 
 Match Match::snapshot() const {
     Match c;
-    c.game = game; c.map_path = map_path; c.seed = seed;
+    c.game = game; c.map_path = map_path; c.seed = seed; c.win_start = win_start;
     // dead units never act again: their memories are not needed to resume
     for (const auto& kv : memories)
         if (kv.first >= 0 && kv.first < int(game.ents.size()) && game.ents[kv.first].alive) c.memories.emplace(kv.first, kv.second);
@@ -77,5 +94,118 @@ size_t Match::approx_bytes() const {
         for (const auto& q : m.bus_q) b += vb(q);
     }
     return b;
+}
+
+// ---- mirrored states (neural_train's start-state curriculum)
+// The map's symmetry, as ObsMemory::mirror numbers it: 0 rotation by 180
+// degrees, 1 mirror x (x -> W-1-x), 2 mirror y; -1 if none fits.
+static int map_symmetry(const fe::Game& g) {
+    for (int s = 0; s < 3; s++) {
+        bool ok = true;
+        for (int y = 0; y < g.H && ok; y++)
+            for (int x = 0; x < g.W && ok; x++) {
+                const int mx = s == 2 ? x : g.W - 1 - x, my = s == 1 ? y : g.H - 1 - y;
+                ok = g.env[g.idx(x, y)] == g.env[g.idx(mx, my)];
+            }
+        if (!ok) continue;
+        const int c0 = g.teams[0].core, c1 = g.teams[1].core;
+        if (c0 < 0 || c1 < 0) continue;
+        const auto& a = g.ents[c0]; const auto& b = g.ents[c1];
+        const int mx = s == 2 ? a.x : g.W - 2 - a.x, my = s == 1 ? a.y : g.H - 2 - a.y;   // 2x2 footprint
+        if (mx == b.x && my == b.y) return s;
+    }
+    return -1;
+}
+static int mirror_dir(int d, int s) {
+    if (d < 1 || d > 8) return d;
+    const int dx = fe::DX[d], dy = fe::DY[d];
+    const int mx = s == 2 ? dx : -dx, my = s == 1 ? dy : -dy;
+    for (int k = 1; k <= 8; k++) if (fe::DX[k] == mx && fe::DY[k] == my) return k;
+    return d;
+}
+
+Match Match::mirrored(int side, bool clone_first) const {
+    Match c;
+    c.map_path = map_path; c.seed = seed; c.win_start = win_start;
+    c.game = game;
+    fe::Game& g = c.game;
+    const int s = map_symmetry(game);
+    if (s < 0) { std::fprintf(stderr, "Match::mirrored: no map symmetry found\n"); std::abort(); }
+    const int other = 1 - side;
+    auto mt = [&](int x, int y, bool core) {
+        const int d = core ? 2 : 1;
+        return std::make_pair(s == 2 ? x : g.W - d - x, s == 1 ? y : g.H - d - y);
+    };
+    // the other side: everything but its core goes
+    for (size_t i = 0; i < g.ents.size(); i++)
+        if (g.ents[i].alive && g.ents[i].team == other && g.ents[i].type != fe::CORE) g.kill(int(i));
+    // its core: the mirror of ours (state, not identity)
+    {
+        const auto& src = g.ents[g.teams[side].core];
+        auto& dst = g.ents[g.teams[other].core];
+        dst.hp = src.hp; dst.acd = src.acd; dst.mcd = src.mcd; dst.acted = dst.moved = false;
+    }
+    // our units and buildings, in turn order: each gets its mirror image
+    std::vector<int> mine;
+    for (size_t i = 0; i < g.ents.size(); i++)
+        if (g.ents[i].alive && g.ents[i].team == side && g.ents[i].type != fe::CORE) mine.push_back(int(i));
+    std::sort(mine.begin(), mine.end(), [&](int a, int b) { return g.ents[a].seq < g.ents[b].seq; });
+    long seq = std::max(g.ents[g.teams[0].core].seq, g.ents[g.teams[1].core].seq) + 1;
+    for (int i : mine) {
+        const fe::Entity e = g.ents[i];
+        const auto [x, y] = mt(e.x, e.y, false);
+        const bool is_bot = e.type == fe::BUILDER;
+        const bool busy = !g.inb(x, y) || (is_bot ? g.bot[g.idx(x, y)] >= 0 : g.bld[g.idx(x, y)] >= 0);
+        if (busy) { g.kill(i); continue; }            // its mirror tile is taken (by one of ours): neither stays
+        const int j = g.create(e.type, other, x, y, mirror_dir(e.dir, s));
+        fe::Entity& n = g.ents[j];
+        n.hp = e.hp; n.max_hp = e.max_hp; n.acd = e.acd; n.mcd = e.mcd; n.hcd = e.hcd;
+        n.stored = e.stored; n.res = e.res; n.stack_id = e.stored ? g.new_id() : 0;
+        n.acted = n.moved = false;
+        // turn order: originals and their images alternate
+        g.ents[i].seq = clone_first ? seq + 1 : seq;
+        n.seq = clone_first ? seq : seq + 1;
+        seq += 2;
+    }
+    g.next_seq = seq;
+    // resources: the same for both sides (scale / units follow from create / kill)
+    {
+        const fe::Team& src = g.teams[side];
+        fe::Team& dst = g.teams[other];
+        dst.ti = src.ti; dst.vo = src.vo; dst.ammo = src.ammo;
+        dst.ti_collected = src.ti_collected; dst.vo_collected = src.vo_collected; dst.converted = false;
+        for (auto& t : g.teams) { t.store.fill(0); t.store_next.fill(0); }
+    }
+    g.edge_last.clear(); g.last_moves.clear();
+    // memories: fresh, the terrain our units knew (mirrored for the other side)
+    std::vector<uint8_t> known(size_t(g.W) * g.H, 0);
+    int sym_known = -1;
+    for (const auto& kv : memories) {
+        const int u = kv.first;
+        if (u < 0 || u >= int(game.ents.size()) || !game.ents[u].alive || game.ents[u].team != side) continue;
+        const fe::ObsMemory& m = kv.second;
+        for (size_t t = 0; t < known.size(); t++) known[t] |= m.terrain[t] != fe::T_UNKNOWN;
+        if (m.sym >= 0) sym_known = m.sym;
+    }
+    auto code = [&](int t) -> uint8_t {
+        const int e = g.env[t];
+        return e == fe::WALL ? fe::T_WALL : e == fe::ORE_TI ? fe::T_ORE_TI : e == fe::ORE_VO ? fe::T_ORE_VO : e == fe::VOID ? fe::T_VOID : fe::T_EMPTY;
+    };
+    for (size_t i = 0; i < g.ents.size(); i++) {
+        const fe::Entity& e = g.ents[i];
+        if (!e.alive || !fe::is_unit(e.type)) continue;
+        fe::ObsMemory m;
+        m.init(g, e.team);
+        for (int t = 0; t < g.W * g.H; t++) {
+            if (!known[t]) continue;
+            const auto [x, y] = mt(t % g.W, t / g.W, false);
+            const int tt = e.team == side ? t : g.idx(x, y);
+            m.terrain[tt] = code(tt);
+        }
+        if (sym_known >= 0) { m.sym_alive = uint8_t(1u << sym_known); m.sym = sym_known; }
+        m.born = std::max(0, g.round - 100);      // not a late newcomer (it does not wait to post)
+        c.memories.emplace(int(i), std::move(m));
+    }
+    return c;
 }
 }

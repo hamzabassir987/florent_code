@@ -30,6 +30,9 @@ struct Match {
     int critic_round=-1;
     std::vector<int32_t> critic_channels, critic_scalars;
     std::unordered_map<int, fe::ObsMemory> memories;
+    // Training window: the actor's round input is round - win_start and its
+    // rounds-left input (S_CLOCK) max_turns - round; the critic's round too.
+    int win_start = 0;
     bool load(const std::string& path, uint64_t s);
     bool load_bytes(const std::string& map26, uint64_t s);   // a generated map (rl/sim/map_gen.hpp)
     void reset();
@@ -49,6 +52,12 @@ struct Match {
     // A copy to resume later (neural_train's start-state curriculum): the engine,
     // every unit's fog memory and the team bus; scratch buffers dropped.
     Match snapshot() const;
+    // The same state made even: `side`'s units, buildings and resources kept,
+    // the other side's replaced by their mirror image (the map's symmetry);
+    // fresh memories for every unit, both teams knowing the terrain `side`'s
+    // units knew (mirrored), the team stores cleared. clone_first: the mirror
+    // images act before their originals (turn order), else after.
+    Match mirrored(int side, bool clone_first) const;
     size_t approx_bytes() const;           // heap held by a snapshot (estimate)
 };
 }

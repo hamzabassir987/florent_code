@@ -69,6 +69,15 @@ struct Knobs {
     float swing_threshold = 0.4f;
     int swing_window = 10, swing_lookback = 30, snap_every = 20;
     int snap_mb = 2000;        // the saved states' memory budget (oldest dropped first)
+    // fresh_share: share of the game slots that always restart at round 0; the
+    // others restart from a saved state (event / swing per snap_event / snap_swing,
+    // else a random state, captured from training games with probability
+    // snap_random_p every snap_every rounds), mirrored when snap_mirror
+    float fresh_share = 1.f, snap_random_p = 0.f;
+    bool snap_mirror = true;
+    // potential-based shaping: reward ti_shaping * (gamma * phi' - phi) per round,
+    // phi = (Ti collected by A - by B) / 1000 (0 once the game is over)
+    float ti_shaping = 0.f;
 };
 
 // Ore radius for one game: uniform in ore_radius_min..ore_radius (deterministic in
@@ -106,6 +115,10 @@ inline bool read_entropy_file(const std::string& path, Knobs& k) {
         if (key == "swing_lookback") { k.swing_lookback = std::clamp(int(v), 0, 300); return; }
         if (key == "snap_every") { k.snap_every = std::clamp(int(v), 1, 100); return; }
         if (key == "snap_mb") { k.snap_mb = std::max(0, int(v)); return; }
+        if (key == "fresh_share") { k.fresh_share = std::clamp(float(v), 0.f, 1.f); return; }
+        if (key == "snap_random_p") { k.snap_random_p = std::clamp(float(v), 0.f, 1.f); return; }
+        if (key == "snap_mirror") { k.snap_mirror = v != 0; return; }
+        if (key == "ti_shaping") { k.ti_shaping = std::max(0.f, float(v)); return; }
         for (int h = 0; h < NUM_HEAD_IDS; h++)
             if (key == HEAD_NAMES[h]) { k.head_entropy[h] = float(v); return; }
         std::cerr << "entropy_file: unknown field '" << key << "', ignored\n";
