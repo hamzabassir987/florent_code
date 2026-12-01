@@ -378,6 +378,16 @@ class Player:
             wr = 0 if r < WINDOW_HOLD else min(WINDOW, r - WINDOW_HOLD)
             scalars[ROUND_SCALAR], scalars[CLOCK_SCALAR] = wr, WINDOW - wr
         acts, _ = HEADS.decide_destruct(self.student.logits(HEADS.P_GUNNER, spatial + scalars))
+        if acts:                                     # first its "gone" word on the team bus (as Match::act)
+            ct = api.ct
+            mem = self.actor_encoder.memories.get(ct.get_id())
+            p = ct.get_position()
+            rep = mem.gone_report(ct.get_id(), ct.get_current_round(), p.x, p.y, api.Tinv[ct.get_entity_type()]) if mem else None
+            if rep:
+                try:
+                    ct.write_store(rep[0], rep[1])
+                except Exception:
+                    pass
         for a in acts:
             HEADS.apply(api, a)
         return bool(acts)

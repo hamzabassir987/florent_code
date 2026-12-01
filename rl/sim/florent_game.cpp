@@ -46,6 +46,14 @@ static void window_clock(const fe::Game& g, int win_start, int32_t* sc) {
 }
 int Match::terminal_reward(int team) const { if(!game.over || game.winner<0) return 0; return game.winner==team ? 1 : -1; }
 int Match::act(int entity,const Candidate& c){
+    // a turret self-destructing: first its "gone" word on the team bus (as the bot)
+    if (c.kind == ActionKind::SelfDestruct && entity >= 0 && entity < int(game.ents.size()) && game.ents[entity].alive) {
+        auto it = memories.find(entity);
+        const auto& e = game.ents[entity];
+        std::pair<int, uint32_t> w;
+        if (it != memories.end() && it->second.gone_report(uint64_t(uint32_t(e.id)), game.round, e.x, e.y, e.type, w))
+            game.write_store(e.team, w.first, int64_t(w.second));
+    }
     const int r = apply_candidate(game,entity,c);
     // the core just spawned a builder: its next report carries the spawn bit (team bus)
     if (r == fe::OK && c.kind == ActionKind::Spawn) { auto it = memories.find(entity); if (it != memories.end()) it->second.spawned_now = true; }

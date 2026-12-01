@@ -204,6 +204,11 @@ struct ObsMemory {
     void merge_store(const int64_t* store16, int round);
     // the reports to write this turn: (slot, word) pairs, at most one per group
     void next_reports(uint64_t unit_id, int round, std::vector<std::pair<int, uint32_t>>& out);
+    // A turret about to self-destruct: the one G_MINE removal word for its own tile
+    // (every teammate's merge_store drops it from memory), written straight to a
+    // store slot (its queue dies with it). Also clears the tile here. False: not a
+    // reported type (launcher, spike, ...).
+    bool gone_report(uint64_t unit_id, int round, int x, int y, int type, std::pair<int, uint32_t>& out);
     int own_count(int type) const;          // own buildings of a type in memory (seen or reported)
     uint32_t extra_bits() const;            // symmetry bits carried by every report
     // map symmetry (0: 180 rotation, 1: mirror x, 2: mirror y): candidates

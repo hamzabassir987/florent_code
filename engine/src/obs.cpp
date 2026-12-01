@@ -617,6 +617,19 @@ void ObsMemory::update(const Game& g, int actor) {
     OPA(OP_U_DELIV, op0);
 }
 
+bool ObsMemory::gone_report(uint64_t unit_id, int round, int x, int y, int type, std::pair<int, uint32_t>& out) {
+    const int c = code_of(MINE_TYPES, 6, type);
+    if (c < 0 || x < 0 || y < 0 || x >= W || y >= H) return false;
+    const int t = y * W + x;
+    if (bld_id[t] >= 0 && bld_team[t] == team && bld_type[t] == type) {
+        bld_id[t] = -1; bld_type[t] = -1; bld_team[t] = -1; bld_dir[t] = -1; bld_hp[t] = -1;
+    }
+    const uint32_t key = uint32_t(t) | uint32_t(c) << 11 | W_REMOVE;
+    const uint64_t k = unit_id + uint64_t(round);
+    out = {BUS_BASE[G_MINE] + int(k % uint64_t(BUS_SIZE[G_MINE])), W_MARK | key | extra_bits()};
+    return true;
+}
+
 void ObsMemory::next_reports(uint64_t unit_id, int round, std::vector<std::pair<int, uint32_t>>& out) {
     OPT(op0);
     struct OpEnd { unsigned long long& t; ~OpEnd() { OPA(OP_U_REPORTS, t); } };

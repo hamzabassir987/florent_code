@@ -133,3 +133,10 @@ void fe_critic_encode(Game* g, int* out, int* scal) {
     for (size_t i = 0; i < sc.size(); i++) scal[i] = sc[i];
 }
 }
+
+extern "C" int fe_obs_gone_report(void* p, long long unit_id, int round, int x, int y, int type, int* slot, long long* word) {
+    std::pair<int, uint32_t> w;
+    if (!static_cast<fe::ObsMemory*>(p)->gone_report(uint64_t(unit_id), round, x, y, type, w)) return 0;
+    *slot = w.first; *word = (long long)w.second;
+    return 1;
+}

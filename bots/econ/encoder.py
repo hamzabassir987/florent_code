@@ -528,6 +528,18 @@ class ObsMemory:
                 for it in q:
                     it.due = min(it.due, rnd)
 
+    def gone_report(self, unit_id, rnd, x, y, typ):
+        """A turret about to self-destruct: (slot, word), the G_MINE removal of its own
+        tile written straight to the store (as gone_report in C++); clears the tile
+        here. None: not a reported type."""
+        if typ not in MINE_TYPES or not (0 <= x < self.W and 0 <= y < self.H):
+            return None
+        t = y * self.W + x
+        if self.bld_id[t] >= 0 and self.bld_team[t] == self.team and self.bld_type[t] == typ:
+            self.bld_id[t] = self.bld_type[t] = self.bld_team[t] = self.bld_dir[t] = self.bld_hp[t] = -1
+        key = t | (MINE_TYPES.index(typ) << 11) | W_REMOVE
+        return BUS_BASE[G_MINE] + (unit_id + rnd) % BUS_SIZE[G_MINE], W_MARK | key | self.extra_bits()
+
     def next_reports(self, unit_id, rnd):
         """This turn's writes: [(slot, word)], at most one per slot group."""
         out = []
