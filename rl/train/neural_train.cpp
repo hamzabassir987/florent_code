@@ -2192,7 +2192,7 @@ int main(int argc, char** argv) {
             if (!gopt[gk]) gopt[gk] = std::make_unique<FusedAdam>(gate_params, K.actor_lr);
             gopt[gk]->set_lr(K.actor_lr);
             const long n = long(gate_batch[gk].size());
-            std::vector<long> ch(n); std::vector<float> olp(n), adv(n), wt(n, 1.f);
+            std::vector<long> ch(n); std::vector<float> olp(n), adv(n);
             long n1 = 0, n_spike = 0, n_launch = 0;
             for (long i = 0; i < n; i++) {
                 const Rec& rc = gate_batch[gk][i].recs[0];
@@ -2200,25 +2200,45 @@ int main(int argc, char** argv) {
                 n1 += ch[i] == 1;
                 n_spike += gate_batch[gk][i].utype == fe::SPIKE; n_launch += gate_batch[gk][i].utype == fe::LAUNCHER;
             }
-            // the turret: both choices weigh the same in the surrogate (self-destructs are
-            // rare): weight n / (2 * count of that choice); BALANCE_TURRET=0 turns it off
+            // the turret: batches of TURRET_MB (1500), half self-destruct and half keep
+            // samples (the rarer side drawn again when it runs out, so a batch is always
+            // full), at most 10 steps an update; what is left over is not used.
+            // BALANCE_TURRET=0: plain shuffled minibatches as the gate.
             static const bool BAL = env_int("BALANCE_TURRET", 1) != 0;
-            if (gk == 1 && BAL && n1 > 0 && n1 < n)
-                for (long i = 0; i < n; i++) wt[i] = float(double(n) / (2.0 * double(ch[i] == 1 ? n1 : n - n1)));
+            static const long TURRET_MB = env_int("TURRET_MB", 1500);
+            const bool balanced = gk == 1 && BAL;
+            std::vector<long> pool1, pool0;
+            for (long i = 0; i < n; i++) (ch[i] == 1 ? pool1 : pool0).push_back(i);
             auto GSP = gate_sp[gk].to(dev), GSC = gate_sc[gk].to(dev);
             auto GCH = torch::tensor(ch, torch::kLong).to(dev), GOLP = torch::tensor(olp).to(dev), GADV = torch::tensor(adv).to(dev);
-            auto GWT = torch::tensor(wt).to(dev);
             std::vector<long> ord(n); std::iota(ord.begin(), ord.end(), 0);
             std::mt19937 gshuf(uint32_t(it) * 40503u + 7u + uint32_t(gk));
             double gsurr = 0, gent = 0, gkl = 0; long gsteps = 0;
             const double coef = K.head_entropy[GH];
             // at most 10 steps an update (as the main update): minibatch max(GATE_MB, n / 10)
-            const long MB = std::max(GATE_MB, (n + 9) / 10);
+            const long MB = balanced ? TURRET_MB : std::max(GATE_MB, (n + 9) / 10);
+            const long STEPS = balanced ? std::min(10L, (n + TURRET_MB - 1) / TURRET_MB) : (n + MB - 1) / MB;
+            // draw k indices from a pool, shuffled; reshuffled and drawn again when it runs out
+            auto draw = [&](std::vector<long>& pool, size_t& pos, long k, std::vector<long>& out) {
+                for (long j = 0; j < k && !pool.empty(); j++) {
+                    if (pos == 0) std::shuffle(pool.begin(), pool.end(), gshuf);
+                    out.push_back(pool[pos]); pos = (pos + 1) % pool.size();
+                }
+            };
+            size_t p1 = 0, p0 = 0;
             for (int ep = 0; ep < EPOCHS; ep++) {
                 std::shuffle(ord.begin(), ord.end(), gshuf);
-                for (long b0 = 0; b0 < n; b0 += MB) {
-                    const long b1 = std::min(n, b0 + MB);
-                    auto ix = torch::tensor(std::vector<long>(ord.begin() + b0, ord.begin() + b1), torch::kLong).to(dev);
+                for (long st = 0; st < STEPS; st++) {
+                    std::vector<long> bix;
+                    if (balanced) {
+                        const long h1 = pool0.empty() ? MB : pool1.empty() ? 0 : MB / 2;
+                        draw(pool1, p1, h1, bix);
+                        draw(pool0, p0, MB - long(bix.size()), bix);
+                    } else {
+                        const long b0 = st * MB, b1 = std::min(n, b0 + MB);
+                        bix.assign(ord.begin() + b0, ord.begin() + b1);
+                    }
+                    auto ix = torch::tensor(bix, torch::kLong).to(dev);
                     auto lg = net->logits_split(GP, GSP.index_select(0, ix), GSC.index_select(0, ix))
                                   .narrow(1, head_offset(GP, GH), 2);
                     auto lsm = torch::log_softmax(lg, 1);
@@ -2226,8 +2246,7 @@ int main(int argc, char** argv) {
                     auto log_ratio = new_lp - GOLP.index_select(0, ix);
                     auto ratio = torch::exp(log_ratio);
                     auto A = GADV.index_select(0, ix);
-                    auto Wb = GWT.index_select(0, ix);
-                    auto surr = (torch::min(ratio * A, torch::clamp(ratio, 1 - CLIP_EPS, 1 + CLIP_EPS) * A) * Wb).sum() / Wb.sum();
+                    auto surr = torch::min(ratio * A, torch::clamp(ratio, 1 - CLIP_EPS, 1 + CLIP_EPS) * A).mean();
                     auto H = -(lsm.exp() * lsm).sum(1).mean();
                     auto loss = -surr - coef * H;
                     gopt[gk]->zero_grad();
@@ -2244,7 +2263,7 @@ int main(int argc, char** argv) {
                       << "  entropy " << gent / std::max(1L, gsteps) << "  kl " << gkl / std::max(1L, gsteps)
                       << "  P(" << (gk ? "self-destruct" : "place") << ") now " << pl.select(1, 1).mean().item<double>() << " (in the batch: "
                       << std::count(ch.begin(), ch.end(), 1L) << "/" << n << ")";
-            if (gk == 1) std::cout << "  spike " << n_spike << " / launcher " << n_launch << " decisions" << (BAL ? ", choices balanced" : "");
+            if (gk == 1) std::cout << "  spike " << n_spike << " / launcher " << n_launch << " decisions" << (balanced ? ", batches half self-destruct / half keep" : "");
             std::cout << std::endl;
         }
         const auto t_upd = std::chrono::steady_clock::now();
