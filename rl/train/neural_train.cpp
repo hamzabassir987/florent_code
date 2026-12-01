@@ -223,22 +223,22 @@ static constexpr int SNAP_KINDS = 11;
 struct SnapBuffer {
     std::mutex mu;
     std::deque<Snap> q[SNAP_KINDS];
-    size_t bytes = 0, cap = 0;
+    size_t bytes = 0, cap = 0;     // cap: the memory budget of EACH kind (snap_mb, per builder slot)
+    size_t kbytes[SNAP_KINDS] = {};
     int repeat = 1;                // uses of each saved state (snap_repeat)
     long added[SNAP_KINDS] = {}, started[SNAP_KINDS] = {}, dropped = 0;
     void add(Snap&& sn) {
         std::lock_guard<std::mutex> lk(mu);
         sn.uses = repeat;
-        bytes += sn.bytes; added[sn.kind]++;
-        q[sn.kind].push_back(std::move(sn));
-        trim();
+        const int k = sn.kind;
+        bytes += sn.bytes; kbytes[k] += sn.bytes; added[k]++;
+        q[k].push_back(std::move(sn));
+        trim(k);
     }
-    void trim() {                  // oldest first, alternating kinds from the larger queue
-        while (bytes > cap) {
-            int big = 0; for (int k = 1; k < SNAP_KINDS; k++) if (q[k].size() > q[big].size()) big = k;
-            if (q[big].empty()) break;
-            auto& d = q[big];
-            bytes -= d.front().bytes; d.pop_front(); dropped++;
+    void trim(int k) {             // each kind on its own budget: its oldest first
+        auto& d = q[k];
+        while (kbytes[k] > cap && !d.empty()) {
+            bytes -= d.front().bytes; kbytes[k] -= d.front().bytes; d.pop_front(); dropped++;
         }
     }
     // one use of a random saved state of this kind (false: none)
@@ -248,7 +248,7 @@ struct SnapBuffer {
         if (d.empty()) return false;
         const size_t i = rng() % d.size();
         m = d[i].m; label = d[i].label; if (base) *base = d[i].base; started[kind]++;
-        if (--d[i].uses <= 0) { bytes -= d[i].bytes; d.erase(d.begin() + long(i)); }
+        if (--d[i].uses <= 0) { bytes -= d[i].bytes; kbytes[kind] -= d[i].bytes; d.erase(d.begin() + long(i)); }
         return true;
     }
     size_t count(int kind) { std::lock_guard<std::mutex> lk(mu); return q[kind].size(); }
@@ -1934,7 +1934,8 @@ int main(int argc, char** argv) {
         if (g_slot_mode) {
             std::cout << "  " << lfmt::label("slot snaps") << "new " << snap_slot_new << "   saved per slot";
             for (int k = 0; k < N_SLOTS; k++) std::cout << " " << g_snaps.count(3 + k);
-            std::cout << "   started (slot " << g_active_slot << ") " << g_snaps.started[3 + g_active_slot] << std::endl;
+            std::cout << "   started (slot " << g_active_slot << ") " << g_snaps.started[3 + g_active_slot]
+                      << "   memory " << (g_snaps.bytes >> 20) << " MB (" << K.snap_mb << " MB a slot)" << std::endl;
         }
         if (g_store.skipped > 0) {
             // the store filled up: record a smaller share from the next rollout on, so

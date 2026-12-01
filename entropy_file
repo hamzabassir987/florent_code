@@ -59,9 +59,9 @@ launcher_mode      0.007
 launcher_bot       0.007
 launcher_dest      0.007
 
-# snap_mb: memory budget of the builder slots' spawn states (~0.5 MB each, all 8
-# slots together; the oldest go first)
-snap_mb 1500
+# snap_mb: memory budget of EACH builder slot's spawn states (~0.5 MB a state; a
+# slot over it drops its own oldest first). 8 slots: up to 8 x snap_mb in RAM
+snap_mb 500
 
 # Ti reward: ti_shaping * (Ti collected this round by A - by B) / 1000 per round,
 # on top of the +-1 result and never taken back (a 300 Ti lead over the window
