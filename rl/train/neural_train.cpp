@@ -272,7 +272,8 @@ struct Slot {
     long store_skipped = 0;                               // fused rollout: recorded decisions dropped (store full)
     const float* lg = nullptr;                            // its logits row after the forward
     bool recorded = false;                                // the last decision was recorded
-    bool dec_greedy = false; int bnet = 0;           // slot mode: this builder's net; greedy + not recorded (not the learning slot)
+    bool dec_greedy = false; int bnet = 0;
+    int learner[2] = {-1, -1};                       // slot mode: per team, the builder (entity index) the learning slot plays           // slot mode: this builder's net; greedy + not recorded (not the learning slot)
     bool sd = false; int sd_then = -1;               // turret self-destruct forward (P_GUNNER) first; then this policy (-1: none)
     bool gate = false; Candidate gate_build;              // the waiting builder asks the sentinel gate first
     bool msg_only = false;                                // the waiting builder only chooses its intention (no other choice)
@@ -403,7 +404,7 @@ static void start_game(Slot& s, const Setup& S) {
     s.swing_last = -1000;
     if (start_from_snapshot(s, S)) {
         s.start_round = 0;
-        s.started = true; s.in_round = false; s.done = false;
+        s.started = true; s.in_round = false; s.done = false; s.learner[0] = s.learner[1] = -1; s.learner[0] = s.learner[1] = -1;
         s.segs.push_back(Segment());
         event_baseline(s);
         for (int t = 0; t < 2; t++) s.ti_start[t] = s.m.game.teams[t].ti_collected;
@@ -436,7 +437,7 @@ static void start_game(Slot& s, const Setup& S) {
     s.m.win_start = 0;
     s.m.game.max_turns = S.K->game_rounds;
     s.m.game.limit_ore(ore_r, ore_seed);
-    s.started = true; s.in_round = false; s.done = false;
+    s.started = true; s.in_round = false; s.done = false; s.learner[0] = s.learner[1] = -1;
     s.segs.push_back(Segment());
     event_baseline(s);
     for (int t = 0; t < 2; t++) s.ti_start[t] = s.m.game.teams[t].ti_collected;
@@ -555,8 +556,14 @@ static void advance(Slot& s, const Setup& S, int stretch, bool restart, bool tra
             s.need = true; s.ent = a; s.policy = p; s.net = s.net_of[m.game.ents[a].team];
             s.dec_greedy = false; s.bnet = s.net;
             if (g_slot_mode && p == P_BUILDER) {
-                s.bnet = s.net = builder_net(s.net_of[m.game.ents[a].team], m.game.ents[a].id);
-                s.dec_greedy = int(uint32_t(m.game.ents[a].id) % N_SLOTS) != g_active_slot;
+                // one learner per team: the first builder to act (again after it dies) is
+                // played by the learning slot's model, sampled and recorded; every other
+                // builder by its own slot model (id % 8), greedy, not recorded
+                const int tm = m.game.ents[a].team;
+                int& L = s.learner[tm];
+                if (L < 0 || L >= int(m.game.ents.size()) || !m.game.ents[L].alive || m.game.ents[L].type != fe::BUILDER) L = a;
+                if (a == L) { s.bnet = s.net = (s.net_of[tm] == 0 ? 2 : 2 + N_SLOTS) + g_active_slot; s.dec_greedy = false; }
+                else { s.bnet = s.net = builder_net(s.net_of[tm], m.game.ents[a].id); s.dec_greedy = true; }
             }
             // sentinel gate: a builder that can build an aimed sentinel asks the gate
             // network (P_SENTINEL, on this builder's input) first; "no": a second
