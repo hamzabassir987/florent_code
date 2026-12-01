@@ -1,18 +1,43 @@
 #include "florent_game.hpp"
+#include "../../engine/src/obs_prof.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <atomic>
 namespace florent_rl {
 bool Match::load(const std::string& p,uint64_t s){ map_path=p; seed=s; return game.load_map(p); }
 bool Match::load_bytes(const std::string& b,uint64_t s){ map_path="(generated)"; seed=s; return game.load_map_bytes(reinterpret_cast<const uint8_t*>(b.data()), b.size()); }
-void Match::reset(){ game.reset(seed); memories.clear(); critic_round=-1; }
+void Match::reset(){ game.reset(seed); memories.clear(); critic_round=-1; critic_pk_round=-1; }
 std::vector<int> Match::acting_units() const { return game.turn_order(); }
 bool Match::round_critic(){
     if(critic_round==game.round) return false;
     fe::encode_critic(game,critic_channels,critic_scalars);
     critic_scalars[0] = game.round - win_start;     // window round (rounds left: max_turns - round)
     critic_round=game.round; return true;
+}
+void Match::round_critic_packed(std::vector<uint32_t>& pk) {
+    if (critic_pk_round != game.round) {       // once per round, as round_critic
+        fe::encode_critic_packed(game, critic_pk, critic_scalars);
+        critic_scalars[0] = game.round - win_start;
+        critic_pk_round = game.round;
+        static const bool check = std::getenv("CRIT_CHECK") && std::atoi(std::getenv("CRIT_CHECK")) != 0;
+        if (check) {
+            std::vector<int32_t> ch, sc;
+            fe::encode_critic(game, ch, sc);
+            sc[0] = game.round - win_start;
+            std::vector<uint32_t> ref;
+            for (size_t i = 0; i < ch.size(); i++) { const uint8_t v = uint8_t(ch[i]); if (v) ref.push_back(uint32_t(i) << 8 | v); }
+            if (ref != critic_pk || sc != critic_scalars) {
+                std::fprintf(stderr, "CRIT_CHECK mismatch at round %d: %zu vs %zu entries, scalars %s\n", game.round, critic_pk.size(), ref.size(), sc == critic_scalars ? "same" : "differ");
+                std::abort();
+            }
+            static std::atomic<long> n_checked{0};
+            const long k = ++n_checked;
+            if ((k & (k - 1)) == 0 && k >= 1024) std::fprintf(stderr, "CRIT_CHECK: %ld critic rows identical\n", k);
+        }
+    }
+    pk = critic_pk;
 }
 // the window clock over the encoder's raw round
 static void window_clock(const fe::Game& g, int win_start, int32_t* sc) {
@@ -31,6 +56,7 @@ void Match::observe(int entity) {
     fe::ObsMemory& mem = memories.at(entity);
     // team report bus (as bots/econ/encoder.py): merge the store snapshot, see, post one report
     const int team = game.ents[entity].team;
+    mem.prefetch_turn(game.ents[entity].x, game.ents[entity].y, fe::HALF, game.teams[team].store.data());
     mem.merge_store(game.teams[team].store.data(), game.round);
     mem.update(game, entity);
     std::vector<std::pair<int, uint32_t>> writes;
@@ -44,10 +70,11 @@ void Match::encode_only(int entity, std::vector<float>& out) {
     out.resize(ch.size()+sc.size()); for(size_t i=0;i<ch.size();++i) out[i]=static_cast<float>(ch[i]);
     for(size_t i=0;i<sc.size();++i) out[ch.size()+i]=static_cast<float>(sc[i]);
 }
-long Match::encode_compact(int entity, uint8_t* sp, int16_t* sc) {
-    fe::encode_actor(game, memories.at(entity), entity, enc_ch, enc_sc);
+// encode_actor + clamp (the reference): the values encode_actor_fast must reproduce
+static long encode_compact_ref(const fe::Game& game, const fe::ObsMemory& mem, int entity, int win_start, std::vector<int32_t>& enc_ch,
+                               std::vector<int32_t>& enc_sc, uint8_t* sp, int16_t* sc) {
+    fe::encode_actor(game, mem, entity, enc_ch, enc_sc);
     window_clock(game, win_start, enc_sc.data());
-    // branch-free (vectorized): clamp to 0..255, count the values outside
     const int32_t* c = enc_ch.data();
     int32_t oob32 = 0;
     for (int i = 0; i < fe::ACTOR_SPATIAL; i++) {
@@ -55,10 +82,44 @@ long Match::encode_compact(int entity, uint8_t* sp, int16_t* sc) {
         oob32 += int32_t(uint32_t(v) > 255u);
         sp[i] = uint8_t(v < 0 ? 0 : (v > 255 ? 255 : v));
     }
-    const long oob = oob32;
     for (int i = 0; i < fe::ACTOR_SCALARS; i++) {
         int32_t v = enc_sc[i];
         sc[i] = int16_t(v < -32768 ? -32768 : v > 32767 ? 32767 : v);
+    }
+    return oob32;
+}
+long Match::encode_compact(int entity, uint8_t* sp, int16_t* sc) {
+    // ENC_CHECK=1: every call also runs the reference encoder and aborts on any difference
+    static const bool check = std::getenv("ENC_CHECK") && std::atoi(std::getenv("ENC_CHECK")) != 0;
+    static const bool ref_only = std::getenv("ENC_REF") && std::atoi(std::getenv("ENC_REF")) != 0;   // ENC_REF=1: the reference encoder only
+    const fe::ObsMemory& mem = memories.at(entity);
+    if (ref_only) return encode_compact_ref(game, mem, entity, win_start, enc_ch, enc_sc, sp, sc);
+    int32_t s32[fe::ACTOR_SCALARS];
+    const long oob = fe::encode_actor_fast(game, mem, entity, sp, s32);
+    window_clock(game, win_start, s32);
+    OPT(op0);
+    for (int i = 0; i < fe::ACTOR_SCALARS; i++) {
+        const int32_t v = s32[i];
+        sc[i] = int16_t(v < -32768 ? -32768 : v > 32767 ? 32767 : v);
+    }
+    OPA(fe::OP_E_CLAMP, op0);
+    if (check) {
+        thread_local std::vector<uint8_t> rsp(fe::ACTOR_SPATIAL);
+        int16_t rsc[fe::ACTOR_SCALARS];
+        const long roob = encode_compact_ref(game, mem, entity, win_start, enc_ch, enc_sc, rsp.data(), rsc);
+        int bad = -1;
+        for (int i = 0; i < fe::ACTOR_SPATIAL && bad < 0; i++) if (rsp[i] != sp[i]) bad = i;
+        int bads = -1;
+        for (int i = 0; i < fe::ACTOR_SCALARS && bads < 0; i++) if (rsc[i] != sc[i]) bads = i;
+        if (bad >= 0 || bads >= 0 || roob != oob) {
+            std::fprintf(stderr, "ENC_CHECK mismatch: entity %d type %d round %d: spatial[%d] (channel %d) fast %d ref %d; scalar[%d] fast %d ref %d; oob fast %ld ref %ld\n",
+                         entity, int(game.ents[entity].type), game.round, bad, bad >= 0 ? bad / (fe::PATCH * fe::PATCH) : -1, bad >= 0 ? sp[bad] : 0, bad >= 0 ? rsp[bad] : 0,
+                         bads, bads >= 0 ? sc[bads] : 0, bads >= 0 ? rsc[bads] : 0, oob, roob);
+            std::abort();
+        }
+        static std::atomic<long> n_checked{0};
+        const long k = ++n_checked;
+        if ((k & (k - 1)) == 0 && k >= 1024) std::fprintf(stderr, "ENC_CHECK: %ld encodes identical\n", k);
     }
     return oob;
 }
@@ -78,6 +139,7 @@ Match Match::snapshot() const {
     for (const auto& kv : memories)
         if (kv.first >= 0 && kv.first < int(game.ents.size()) && game.ents[kv.first].alive) c.memories.emplace(kv.first, kv.second);
     c.critic_round = -1;                   // recompute on resume
+    c.critic_pk_round = -1;
     return c;
 }
 

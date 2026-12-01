@@ -23,12 +23,36 @@ inline void targets_from_memory(const fe::ObsMemory& m, Targets& t) {
         if (m.bld_id[i] >= 0 && m.bld_team[i] == m.team && m.bld_type[i] == fe::HARVESTER && m.terrain[i] == fe::T_ORE_VO) t.own_vo_harvesters++;
 }
 
+// targets_from_memory and own_count(LAUNCHER) in one pass over the memory (the same results).
+inline void targets_and_launchers(const fe::ObsMemory& m, Targets& t, int& own_launchers) {
+    t.core.clear(); t.bld.clear();
+    int turrets = 0, vo_harv = 0, launchers = 0;
+    const int n = m.W * m.H;
+    const int32_t* id = m.bld_id.data(); const int8_t* tm = m.bld_team.data(); const int8_t* ty = m.bld_type.data();
+    for (int i = 0; i < n; i++) {
+        if (id[i] < 0) continue;
+        const int type = ty[i];
+        if (tm[i] != m.team) {
+            t.bld.push_back(i);
+            if (type == fe::CORE) t.core.push_back(i);
+            continue;
+        }
+        turrets += type == fe::GUNNER || type == fe::SENTINEL;
+        launchers += type == fe::LAUNCHER;
+        vo_harv += type == fe::HARVESTER && m.terrain[i] == fe::T_ORE_VO;
+    }
+    t.own_turrets = turrets; t.own_vo_harvesters = vo_harv;
+    own_launchers = launchers;
+}
+
 struct Match {
     fe::Game game;
     std::string map_path;
     uint64_t seed=1;
     int critic_round=-1;
     std::vector<int32_t> critic_channels, critic_scalars;
+    int critic_pk_round=-1;
+    std::vector<uint32_t> critic_pk;      // round_critic_packed's row of critic_pk_round
     std::unordered_map<int, fe::ObsMemory> memories;
     // Training window: the actor's round input is round - win_start and its
     // rounds-left input (S_CLOCK) max_turns - round; the critic's round too.
@@ -37,6 +61,11 @@ struct Match {
     bool load_bytes(const std::string& map26, uint64_t s);   // a generated map (rl/sim/map_gen.hpp)
     void reset();
     bool round_critic();
+    // The critic row of this round straight in neural_train's packed form
+    // (entry = byte position << 8 | uint8 value, the nonzero bytes in order; the
+    // same as packing encode_critic's channels) and critic_scalars (window
+    // round). CRIT_CHECK=1: also checked against encode_critic.
+    void round_critic_packed(std::vector<uint32_t>& pk);
     int terminal_reward(int team) const;
     std::vector<int> acting_units() const;
     int act(int entity, const Candidate& c);

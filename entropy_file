@@ -6,7 +6,7 @@
 # lr: while this line is here it overrides the 3e-5 -> 1e-5 schedule;
 # delete it to go back to the schedule.
 actor_lr 2e-4
-critic_lr 6e-4
+critic_lr 4e-4
 
 # epochs: passes over each rollout (1-8). With more than one, a minibatch
 # whose KL(old || new) is over 0.03 ends that iteration's updates.
@@ -18,8 +18,8 @@ game_rounds 200
 # ore_radius: >= 0 moves all ore to random tiles within this distance of each core
 # (mirrored, same Ti/Vo counts); -1 keeps the map's ore. Applies to games started afterwards.
 # ore_radius_min: each game draws its radius in ore_radius_min..ore_radius (-1: fixed ore_radius)
-ore_radius 16
-ore_radius_min 6
+ore_radius 24
+ore_radius_min 3
 
 # map generator (rl/sim/map_gen.hpp): random maps shaped like the real ones,
 # symmetric, with the core distance under control. Eval keeps the real maps.
@@ -31,7 +31,7 @@ ore_radius_min 6
 # pit_share: share of generated maps with a pit (the cores face each other across it)
 map_gen 0.9
 core_distance_min 6
-core_distance 15
+core_distance 24
 pit_share 0.15
 
 # eval: every eval_every iterations, eval_games greedy games against the frozen
@@ -41,25 +41,25 @@ eval_every 50
 eval_games 200
 
 # target entropy per head (defaults 0.008)
-core_spawn         0.008
-core_convert       0.008
-builder_mode       0.008
-builder_move       0.008
-builder_build_type 0.008
-builder_build_tile 0.008
-builder_build_dir  0.008
-builder_attack     0.008
-builder_heal       0.008
-builder_destroy    0.008
-gunner_mode        0.008
-gunner_fire        0.008
-gunner_rotate      0.008
-sentinel_mode      0.008
-sentinel_fire      0.008
-launcher_mode      0.008
-launcher_bot       0.008
-launcher_dest      0.008
-builder_msg        0.008
+core_spawn         0.007
+core_convert       0.007
+builder_mode       0.007
+builder_move       0.007
+builder_build_type 0.007
+builder_build_tile 0.007
+builder_build_dir  0.007
+builder_attack     0.007
+builder_heal       0.007
+builder_destroy    0.007
+gunner_mode        0.007
+gunner_fire        0.007
+gunner_rotate      0.007
+sentinel_mode      0.007
+sentinel_fire      0.007
+launcher_mode      0.007
+launcher_bot       0.007
+launcher_dest      0.007
+builder_msg        0.007
 
 # start-state curriculum: shares of new training games that start from a saved
 # mid-game state instead of round 0 (the rest: normal games). Each state is
@@ -92,7 +92,7 @@ snap_mirror 1
 # Ti reward: ti_shaping * (Ti collected this round by A - by B) / 1000 per round,
 # on top of the +-1 result and never taken back (a 300 Ti lead over the window
 # = 0.3 * ti_shaping); 0 = off
-ti_shaping 1
+ti_shaping 0.25
 
 # walled generated maps: maze_share long turning walls, squeeze_share wall
 # lines with only 1-tile gaps (about a quarter of the generated maps together)

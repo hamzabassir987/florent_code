@@ -149,11 +149,20 @@ def _builder_opts(api):
         # attack a hidden mine only where it blocks the conveyor plan (as in C++)
         mine_blocks = hidden_mine and api.plan4 is not None and api.plan4[i] != 0
         attack.append(int(can_hit and (mine_blocks or _enemy_building_on(api, x, y))))
-        heal.append(int(inb and api.call("can_heal", q)))
+        # next to an enemy spike: no heal there, and the only build there is a spike
+        spiked = inb and _enemy_spike_near(api, x, y)
+        # (except healing our own spike there: a spike duel)
+        no_heal = spiked
+        if spiked:
+            hb = _safe(lambda: ct.get_tile_building_id(q))
+            no_heal = not (hb is not None and ct.get_team(hb) == ct.get_team() and api.Tinv[ct.get_entity_type(hb)] == SPIKE)
+        heal.append(int(inb and not no_heal and api.call("can_heal", q)))
         destroy.append(int(inb and api.call("can_destroy", q)))
         if not inb:
             continue
         for t, typ in enumerate(BUILD_ORDER):
+            if spiked and typ != SPIKE:
+                continue
             if typ == LAUNCHER and api.own_launchers is not None and api.own_launchers >= MAX_LAUNCHERS:
                 continue
             if typ == GUNNER:                    # gunners removed
@@ -199,6 +208,19 @@ def _aims(api, typ, x, y, d):
 
 def line_opts(api, typ):
     return api.once('line_opts', lambda: _line_opts(api, typ))
+
+
+def _enemy_spike_near(api, x, y):
+    """A visible enemy spike on one of the 8 tiles around (x, y) (as enemy_spike_near in C++)."""
+    ct = api.ct
+    for d in range(1, 9):
+        xx, yy = x + DXY[d][0], y + DXY[d][1]
+        if not api.inb(xx, yy):
+            continue
+        b = _safe(lambda: ct.get_tile_building_id(api.P(xx, yy)))
+        if b is not None and ct.get_team(b) != ct.get_team() and api.Tinv[ct.get_entity_type(b)] == SPIKE:
+            return True
+    return False
 
 
 def _enemy_building_on(api, x, y):

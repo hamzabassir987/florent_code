@@ -3,6 +3,9 @@
 // the flat parameter vector (ActorImpl::trunk_flat); output: the trunk's
 // centre [n, 32] (same values as ActorImpl::trunk_centre).
 #pragma once
+#if defined(__AVX512BW__)
+#include <immintrin.h>
+#endif
 #include <torch/torch.h>
 
 namespace florent_rl {
@@ -42,6 +45,19 @@ bool rollout_launch(const int* sel, const int* job, const int* cnt, const int* d
 // bytes, in order; returns the count. sp: 8-byte aligned, n bytes.
 inline int pack_actor_row(const uint8_t* sp, int n, uint32_t* pk) {
     int c = 0;
+#if defined(__AVX512BW__)
+    // 64 bytes a step: the nonzero-byte mask, then its set bits
+    int i = 0;
+    for (; i + 64 <= n; i += 64) {
+        const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(sp + i));
+        for (uint64_t m = _mm512_test_epi8_mask(v, v); m; m &= m - 1) {
+            const int pos = i + __builtin_ctzll(m);
+            pk[c++] = (uint32_t(pos) << 8) | sp[pos];
+        }
+    }
+    for (; i < n; i++) if (sp[i]) pk[c++] = (uint32_t(i) << 8) | sp[i];
+    return c;
+#endif
     const int nw = n / 8;
     const uint64_t* w = reinterpret_cast<const uint64_t*>(sp);
     for (int i = 0; i < nw; i++) {

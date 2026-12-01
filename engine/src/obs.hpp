@@ -114,6 +114,22 @@ enum BusGroup { G_MYB = 0,    // slots 0..3: our builders' positions (+ the core
                 G_MINE };     // slots 14..15: our buildings (launcher, spike, gunner, sentinel, mine, harvester; code 6: a conveyor / splitter died)
 constexpr int BUS_BASE[BUS_GROUPS] = {0, 4, 6, 10, 14}, BUS_SIZE[BUS_GROUPS] = {4, 2, 4, 4, 2};
 
+// encode_actor_fast's per-memory cache (obs.cpp): the conveyor planner's and
+// the nav fields' results, with the exact inputs they were computed from. A
+// copy of the memory starts with an empty cache (snapshots stay small and no
+// two memories share one).
+struct EncCache;
+struct EncCacheHolder {
+    EncCache* p = nullptr;
+    EncCacheHolder() = default;
+    EncCacheHolder(const EncCacheHolder&) {}
+    EncCacheHolder(EncCacheHolder&& o) noexcept : p(o.p) { o.p = nullptr; }
+    EncCacheHolder& operator=(const EncCacheHolder&) { reset(); return *this; }
+    EncCacheHolder& operator=(EncCacheHolder&& o) noexcept { if (this != &o) { reset(); p = o.p; o.p = nullptr; } return *this; }
+    ~EncCacheHolder() { reset(); }
+    void reset();
+};
+
 // per-unit fog memory (one instance per unit)
 struct ObsMemory {
     int W = 0, H = 0, team = 0;
@@ -161,8 +177,20 @@ struct ObsMemory {
         int anchor = -1;           // builder groups: tile at the last delivered post
     };
     std::vector<BusItem> bus_q[BUS_GROUPS];
-    std::set<uint32_t> snap;               // the last snapshot's report contents (per group: group << 28 | content)
+    // the last snapshot's report contents (per group: group << 28 | content); a
+    // set of at most 16 values (one per store slot), kept flat
+    struct SnapSet {
+        uint32_t v[16]; int n = 0;
+        void clear() { n = 0; }
+        void insert(uint32_t x) { for (int i = 0; i < n; i++) if (v[i] == x) return; v[n++] = x; }
+        size_t count(uint32_t x) const { for (int i = 0; i < n; i++) if (v[i] == x) return 1; return 0; }
+        size_t size() const { return size_t(n); }
+    } snap;
     std::vector<uint8_t> snap_ore;         // the last snapshot's ore coverage per tile (bit 0 Ti, bit 1 Vo)
+    uint16_t snap_ore_t[64]; int snap_ore_n = 0;   // the tiles set in snap_ore (cleared at the next merge)
+    // prefetch the per-tile memory of the window of half-size `half` around (cx, cy)
+    // and the tiles the team store's reports name (a turn's first touches)
+    void prefetch_turn(int cx, int cy, int half, const int64_t* store16) const;
     std::vector<int32_t> rep_bot_tile;     // builder tag (team * 64 + tag) -> tile of its reported position, -1
     std::vector<int32_t> rep_bot_round;    //   and the round it was reported at
     int born = -1;                         // round of this unit's first turn
@@ -206,11 +234,19 @@ struct ObsMemory {
     void update(const Game& g, int actor);
     // the core's status inputs (its own turn): HP now, enemy in view
     bool core_alarm_now = false;
+    mutable EncCacheHolder enc_cache;   // encode_actor_fast only
 };
 
 // flat int32 buffer; channel-major, index = channel * PATCH*PATCH + (dy+HALF)*PATCH + (dx+HALF)
 void encode_actor(const Game& g, const ObsMemory& m, int actor,
                   std::vector<int32_t>& ch, std::vector<int32_t>& scalars);
+// The same observation, written straight into the trainer's compact form:
+// sp[ACTOR_SPATIAL] = each channel value clamped to 0..255, scalars[ACTOR_SCALARS]
+// as encode_actor; returns how many spatial values were outside 0..255.
+// Bit-identical to encode_actor + clamp (rl/tests/encode_parity.cpp); faster:
+// the conveyor planner and nav fields are cached per memory (recomputed only
+// when their inputs changed) and computed with bitboard BFS.
+long encode_actor_fast(const Game& g, const ObsMemory& m, int actor, uint8_t* sp, int32_t* scalars);
 
 // ---------------------------------------------------------------- critic
 constexpr int CRITIC_PAD = 48;       // maps up to 48x48; larger ones are clipped
@@ -236,5 +272,8 @@ constexpr int CRITIC_CORE_HP = CRITIC_BASE + CRITIC_EXTRA;
 constexpr int CRITIC_SCALARS = CRITIC_CORE_HP + 2;
 
 void encode_critic(const Game& g, std::vector<int32_t>& ch, std::vector<int32_t>& scalars);
+// encode_critic's board as packed entries (byte position << 8 | uint8(value),
+// the nonzero ones, by position) and its scalars.
+void encode_critic_packed(const Game& g, std::vector<uint32_t>& pk, std::vector<int32_t>& scalars);
 
 }  // namespace fe

@@ -85,6 +85,16 @@ static bool enemy_hit(const Game& g, int a, int x, int y) {
     const int hit = u >= 0 ? u : b;
     return hit >= 0 && g.ents[hit].team != g.ents[a].team;
 }
+// an enemy spike (visible to a) on one of the 8 tiles around (x, y). Same in heads.py.
+static bool enemy_spike_near(const Game& g, int a, int x, int y) {
+    for (int k = 1; k <= 8; k++) {
+        const int xx = x + DX[k], yy = y + DY[k];
+        if (!g.inb(xx, yy)) continue;
+        const int b = g.tile_building(a, xx, yy);
+        if (b >= 0 && g.ents[b].type == SPIKE && g.ents[b].team != g.ents[a].team) return true;
+    }
+    return false;
+}
 static bool in_list(const std::vector<int>& v, int t) { for (int x : v) if (x == t) return true; return false; }
 // sentinel / gunner built at (x, y) facing Dir d: does it aim at a target? (Targets)
 static bool aims(const Game& g, int type, int x, int y, int d, const Targets& tg) {
@@ -115,11 +125,17 @@ static void builder_opts(const Game& g, int a, BuilderOpts& o, const int8_t* pla
         // mine cost the untrained network ~1500 Ti in a game); avoiding it is free
         const bool mine_blocks = hidden_mine && plan4 && plan4[i] != 0;
         o.attack[i] = can_hit && (mine_blocks || enemy_building_on(g, a, o.tx[i], o.ty[i]));
-        o.heal[i] = in && g.can_heal(a, o.tx[i], o.ty[i]) == OK;
+        // next to an enemy spike: no heal there, and the only build there is a spike
+        const bool spiked = in && enemy_spike_near(g, a, o.tx[i], o.ty[i]);
+        // (except healing our own spike there: a spike duel)
+        const int hb = in ? g.tile_building(a, o.tx[i], o.ty[i]) : -1;
+        const bool own_spike = hb >= 0 && g.ents[hb].type == SPIKE && g.ents[hb].team == e.team;
+        o.heal[i] = in && (!spiked || own_spike) && g.can_heal(a, o.tx[i], o.ty[i]) == OK;
         o.destroy[i] = in && g.can_destroy(a, o.tx[i], o.ty[i]) == OK;
         for (int t = 0; t < 9; t++) {
             int type = BUILD_ORDER[t];
             if (!in) continue;
+            if (spiked && type != SPIKE) continue;
             if (type == LAUNCHER && own_launchers >= MAX_LAUNCHERS) continue;
             if (type == GUNNER) continue;                       // gunners removed
             // sentinel: only aimed at a known enemy core (aims() below, needs tg); the

@@ -71,6 +71,7 @@
 #include <vector>
 
 #include "../sim/florent_game.hpp"
+#include "../../engine/src/obs_prof.hpp"
 #include "../sim/florent_heads.hpp"
 #include "trunk_fn.hpp"
 #include "entropy_file.hpp"
@@ -180,13 +181,7 @@ struct Segment {                    // one game's rounds inside this stretch
 // A critic row waiting for its value.
 // A critic board row, packed: entry k = (byte position << 8) | value for its
 // nonzero bytes (the board is ~99% zeros), as the uint8 cast of the encoder's
-// int32 channels; expanded on the device (unpack_rows).
-static void pack_critic(const std::vector<int32_t>& ch, std::vector<uint32_t>& out) {
-    out.clear();
-    const int32_t* c = ch.data();
-    const long n = long(ch.size());
-    for (long i = 0; i < n; i++) { const uint8_t v = uint8_t(c[i]); if (v) out.push_back(uint32_t(i) << 8 | v); }
-}
+// int32 channels (Match::round_critic_packed); expanded on the device (unpack_rows).
 struct CriticRow { std::vector<uint32_t> pk; std::vector<int32_t> sc; int seg, rnd; bool boot; bool keep = false; long keep_idx = -1; };
 
 // CPU_PROF build: per-slot rdtsc accumulators of the workers' hot path
@@ -246,6 +241,7 @@ struct SnapBuffer {
 static SnapBuffer g_snaps;
 
 struct Slot {
+    uint64_t row_hash = 0;                           // ROW_HASH=1: hash chain of every encoded input row
 #ifdef CPU_PROF
     unsigned long long cp[CP_N] = {};
 #endif
@@ -452,10 +448,9 @@ static void advance(Slot& s, const Setup& S, int stretch, bool restart, bool tra
             if (stretch > 0 && s.played >= stretch) { s.paused = true; return; }
             if (train) {                              // round start: the critic row of this team-round
                 CPT(tc0);
-                s.m.round_critic();
                 Segment& sg = s.segs.back();
                 CriticRow cr;
-                pack_critic(s.m.critic_channels, cr.pk);
+                s.m.round_critic_packed(cr.pk);
                 cr.sc = s.m.critic_scalars;
                 cr.seg = int(s.segs.size()) - 1; cr.rnd = int(sg.rounds.size()); cr.boot = false;
                 sg.rounds.push_back(RoundE());
@@ -507,10 +502,20 @@ static void advance(Slot& s, const Setup& S, int stretch, bool restart, bool tra
             CPA(s, CP_OBSERVE, t0); CPT(t1);
             // encode first: the conveyor planner mask (path channel) is part of has_choice, as in the bot
             const long oob = m.encode_compact(a, s.in_sp, s.in_sc);
+            {
+                static const bool rh = std::getenv("ROW_HASH") != nullptr;
+                if (rh) {
+                    uint64_t h = s.row_hash ^ (uint64_t(a) << 32 | uint64_t(m.game.round));
+                    const uint8_t* q = s.in_sp;
+                    for (int i = 0; i + 8 <= fe::ACTOR_SPATIAL; i += 8) { uint64_t w; std::memcpy(&w, q + i, 8); h = (h ^ w) * 0x100000001B3ull; }
+                    for (int i = fe::ACTOR_SPATIAL / 8 * 8; i < fe::ACTOR_SPATIAL; i++) h = (h ^ q[i]) * 0x100000001B3ull;
+                    for (int i = 0; i < fe::ACTOR_SCALARS; i++) h = (h ^ uint64_t(uint16_t(s.in_sc[i]))) * 0x100000001B3ull;
+                    s.row_hash = h;
+                }
+            }
             CPA(s, CP_ENCODE, t1); CPT(t2);
             plan4_from_obs(s.in_sp, s.plan4);
-            s.own_launchers = m.memories.at(a).own_count(fe::LAUNCHER);
-            targets_from_memory(m.memories.at(a), s.tg);
+            targets_and_launchers(m.memories.at(a), s.tg, s.own_launchers);
             CPA(s, CP_TARGETS, t2); CPT(t3);
             const bool choice = has_choice(m.game, a, s.plan4, s.own_launchers, &s.tg);
             CPA(s, CP_CHOICE, t3);
@@ -1079,8 +1084,7 @@ static PlayStats play(std::vector<Slot>& slots, const Setup& S, const std::vecto
         for (int i = 0; i < G; i++) {
             Slot& s = slots[i];
             if (s.done || s.segs.empty() || s.segs.back().terminal || s.segs.back().rounds.empty()) continue;
-            s.m.round_critic();
-            CriticRow cr; pack_critic(s.m.critic_channels, cr.pk); cr.sc = s.m.critic_scalars;
+            CriticRow cr; s.m.round_critic_packed(cr.pk); cr.sc = s.m.critic_scalars;
             cr.seg = int(s.segs.size()) - 1; cr.rnd = -1; cr.boot = true;
             s.crit.push_back(std::move(cr));
         }
@@ -1573,8 +1577,7 @@ static PlayStats play_async(std::vector<Slot>& slots, const Setup& S, const std:
             for (int i = 0; i < G; i++) {
                 Slot& s = slots[i];
                 if (s.done || s.segs.empty() || s.segs.back().terminal || s.segs.back().rounds.empty()) continue;
-                s.m.round_critic();
-                CriticRow cr; pack_critic(s.m.critic_channels, cr.pk); cr.sc = s.m.critic_scalars;
+                CriticRow cr; s.m.round_critic_packed(cr.pk); cr.sc = s.m.critic_scalars;
                 cr.seg = int(s.segs.size()) - 1; cr.rnd = -1; cr.boot = true;
                 rows.push_back({i, std::move(cr)});
             }
@@ -1593,6 +1596,9 @@ static PlayStats play_async(std::vector<Slot>& slots, const Setup& S, const std:
         for (int k = 0; k < CP_N; k++) std::cout << "  " << CP_NAMES[k] << " " << std::setprecision(2) << std::fixed << tot[k] / 1e9;
         std::cout << "  | total " << all / 1e9 << std::endl;
     }
+#endif
+#ifdef OBS_PROF
+    fe::obs_prof_dump();
 #endif
     for (int t = 1; t < T; t++) st.t_busy += busy[t];
     st.workers = NWK;
@@ -1754,6 +1760,11 @@ int main(int argc, char** argv) {
             ? play(slots, S, {&net}, dev, /*stretch=*/0, /*restart=*/false, /*train=*/true, &kept, &cstore)
             : play(slots, S, {&net}, dev, R, /*restart=*/true, /*train=*/true, &kept, &cstore);
         if (K.full_games) for (auto& s : slots) s.started = false;   // switching back: start staggered games
+        if (std::getenv("ROW_HASH")) {
+            uint64_t tot = 0; long dec = 0;
+            for (auto& s : slots) { tot += s.row_hash * 0x9E3779B97F4A7C15ull + uint64_t(&s - &slots[0]); dec += s.decisions; }
+            std::cout << "ROWHASH iter " << it << " " << std::hex << tot << std::dec << " decisions " << dec << std::endl;
+        }
         // ---- start-state curriculum: new event states, then critic swings
         g_snaps.cap = size_t(K.snap_mb) << 20;
         g_snaps.repeat = K.snap_repeat;
