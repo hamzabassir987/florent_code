@@ -421,7 +421,14 @@ bool destruct_turn(const Game& g, int a, bool first_turn) {
     const Entity& e = g.ents[a];
     if (e.type != SPIKE && e.type != LAUNCHER) return false;
     if ((g.round + e.id) % DESTRUCT_PERIOD != 0) return false;
-    if (e.type == LAUNCHER) return true;
+    if (e.type == LAUNCHER) {
+        // the pit launcher (on the pit's edge, as the one the builders must build) never self-destructs
+        if (g.pit_axis >= 0 && g.pit_w >= 1) {
+            const int c = g.pit_axis == 0 ? e.x : e.y;
+            if (c == g.pit_at - 1 || c == g.pit_at + g.pit_w) return false;
+        }
+        return true;
+    }
     if (first_turn) return false;
     for (int dy = -2; dy <= 2; dy++)
         for (int dx = -2; dx <= 2; dx++) {

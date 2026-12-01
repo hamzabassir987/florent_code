@@ -105,7 +105,8 @@ struct Targets {   // (fill with targets_from_memory, rl/sim/florent_game.hpp)
 bool crossing_launcher(int lx, int ly, const Targets* tg);
 
 // Turret self-destruct (spikes, launchers; any unit may self-destruct, checked in
-// fcode): every DESTRUCT_PERIOD rounds ((round + id) % 3 == 0) a launcher, or a
+// fcode): every DESTRUCT_PERIOD rounds ((round + id) % 3 == 0) a launcher (not the
+// one on a pit's edge), or a
 // spike with no visible enemy within 2 tiles (not on its first turn), asks the
 // turret network (the gunner policy, P_GUNNER: gunners are not built) whether to
 // self-destruct: head HG_MODE with only {0 keep, 1 self-destruct} legal.

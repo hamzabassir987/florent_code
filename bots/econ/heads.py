@@ -584,6 +584,13 @@ def destruct_turn(api, first_turn=False):
     if t not in (SPIKE, LAUNCHER) or (ct.get_current_round() + ct.get_id()) % DESTRUCT_PERIOD:
         return False
     if t == LAUNCHER:
+        # the pit launcher (on the pit's edge, as the one the builders must build) never self-destructs
+        pit = _safe(lambda: ct.get_pit())
+        if pit and pit[2] >= 1:
+            p = ct.get_position()
+            c = p.x if pit[0] == "x" else p.y
+            if c == pit[1] - 1 or c == pit[1] + pit[2]:
+                return False
         return True
     if first_turn:
         return False
