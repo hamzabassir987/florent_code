@@ -95,6 +95,21 @@ static bool enemy_spike_near(const Game& g, int a, int x, int y) {
     }
     return false;
 }
+// destroy: only our own barrier or mine, or our own spike with no visible enemy (building or builder) on its
+// 8 neighbours (it hits nothing, yet costs +10% on every price). Same in heads.py.
+static bool idle_own_spike(const Game& g, int a, int x, int y) {
+    const int b = g.tile_building(a, x, y);
+    if (b < 0 || g.ents[b].team != g.ents[a].team) return false;
+    if (g.ents[b].type == BARRIER || g.ents[b].type == MINE) return true;   // our barriers / mines: always
+    if (g.ents[b].type != SPIKE) return false;
+    for (int k = 1; k <= 8; k++) {
+        const int xx = x + DX[k], yy = y + DY[k];
+        if (!g.inb(xx, yy)) continue;
+        const int u = g.bot[g.idx(xx, yy)], c = g.tile_building(a, xx, yy);
+        if ((u >= 0 && g.ents[u].team != g.ents[a].team) || (c >= 0 && g.ents[c].team != g.ents[a].team)) return false;
+    }
+    return true;
+}
 static bool in_list(const std::vector<int>& v, int t) { for (int x : v) if (x == t) return true; return false; }
 // sentinel / gunner built at (x, y) facing Dir d: does it aim at a target? (Targets)
 static bool aims(const Game& g, int type, int x, int y, int d, const Targets& tg) {
@@ -131,7 +146,7 @@ static void builder_opts(const Game& g, int a, BuilderOpts& o, const int8_t* pla
         const int hb = in ? g.tile_building(a, o.tx[i], o.ty[i]) : -1;
         const bool own_spike = hb >= 0 && g.ents[hb].type == SPIKE && g.ents[hb].team == e.team;
         o.heal[i] = in && (!spiked || own_spike) && g.can_heal(a, o.tx[i], o.ty[i]) == OK;
-        o.destroy[i] = in && g.can_destroy(a, o.tx[i], o.ty[i]) == OK;
+        o.destroy[i] = in && idle_own_spike(g, a, o.tx[i], o.ty[i]) && g.can_destroy(a, o.tx[i], o.ty[i]) == OK;
         for (int t = 0; t < 9; t++) {
             int type = BUILD_ORDER[t];
             if (!in) continue;

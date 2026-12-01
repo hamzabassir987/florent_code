@@ -157,7 +157,7 @@ def _builder_opts(api):
             hb = _safe(lambda: ct.get_tile_building_id(q))
             no_heal = not (hb is not None and ct.get_team(hb) == ct.get_team() and api.Tinv[ct.get_entity_type(hb)] == SPIKE)
         heal.append(int(inb and not no_heal and api.call("can_heal", q)))
-        destroy.append(int(inb and api.call("can_destroy", q)))
+        destroy.append(int(inb and _idle_own_spike(api, x, y) and api.call("can_destroy", q)))
         if not inb:
             continue
         for t, typ in enumerate(BUILD_ORDER):
@@ -208,6 +208,30 @@ def _aims(api, typ, x, y, d):
 
 def line_opts(api, typ):
     return api.once('line_opts', lambda: _line_opts(api, typ))
+
+
+def _idle_own_spike(api, x, y):
+    """What a builder may destroy on (x, y): our own barrier or mine, or our own spike
+    with no visible enemy building or builder on its 8 neighbours (as idle_own_spike in C++)."""
+    ct = api.ct
+    b = _safe(lambda: ct.get_tile_building_id(api.P(x, y)))
+    if b is None or ct.get_team(b) != ct.get_team():
+        return False
+    bt = api.Tinv[ct.get_entity_type(b)]
+    if bt in (BARRIER, MINE):                     # our barriers / mines: always
+        return True
+    if bt != SPIKE:
+        return False
+    for d in range(1, 9):
+        xx, yy = x + DXY[d][0], y + DXY[d][1]
+        if not api.inb(xx, yy):
+            continue
+        q = api.P(xx, yy)
+        u = _safe(lambda: ct.get_tile_builder_bot_id(q))
+        c = _safe(lambda: ct.get_tile_building_id(q))
+        if (u is not None and ct.get_team(u) != ct.get_team()) or (c is not None and ct.get_team(c) != ct.get_team()):
+            return False
+    return True
 
 
 def _enemy_spike_near(api, x, y):
