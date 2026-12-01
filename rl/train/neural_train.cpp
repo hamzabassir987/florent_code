@@ -85,6 +85,15 @@ using namespace florent_rl;
 namespace fs = std::filesystem;
 
 static int env_int(const char* k, int d) { const char* v = std::getenv(k); return v ? std::atoi(v) : d; }
+// ---- builder slots (BUILDER_SLOTS=1): 8 builder models, slot = unit id % 8, plus the
+// base model (core, launchers, sentinel gate, turrets). Nets: 0 live base, 1 frozen
+// base, 2..9 live slots, 10..17 frozen slots. Each phase of SLOT_PHASE (500)
+// iterations one slot learns (samples, recorded); the other slots play greedy and
+// are not recorded; the base always learns.
+constexpr int N_SLOTS = 8;
+static bool g_slot_mode = false;
+static int g_active_slot = 0;
+static int builder_net(int base_net, int id) { return (base_net == 0 ? 2 : 2 + N_SLOTS) + int(uint32_t(id) % N_SLOTS); }
 static float env_float(const char* k, float d) { const char* v = std::getenv(k); return v ? float(std::atof(v)) : d; }
 
 constexpr double INITIAL_LR = 3e-5, FINAL_LR = 1e-5;
@@ -263,6 +272,7 @@ struct Slot {
     long store_skipped = 0;                               // fused rollout: recorded decisions dropped (store full)
     const float* lg = nullptr;                            // its logits row after the forward
     bool recorded = false;                                // the last decision was recorded
+    bool dec_greedy = false; int bnet = 0;           // slot mode: this builder's net; greedy + not recorded (not the learning slot)
     bool sd = false; int sd_then = -1;               // turret self-destruct forward (P_GUNNER) first; then this policy (-1: none)
     bool gate = false; Candidate gate_build;              // the waiting builder asks the sentinel gate first
     bool msg_only = false;                                // the waiting builder only chooses its intention (no other choice)
@@ -502,7 +512,7 @@ static void advance(Slot& s, const Setup& S, int stretch, bool restart, bool tra
                     if (s.pk) s.pk_n = pack_actor_row(s.in_sp, fe::ACTOR_SPATIAL, s.pk);
                     s.msg_only = false; s.gate = false;
                     s.sd = true; s.sd_then = -1;
-                    s.need = true; s.ent = a; s.policy = P_GUNNER; s.net = s.net_of[m.game.ents[a].team];
+                    s.need = true; s.ent = a; s.policy = P_GUNNER; s.net = s.net_of[m.game.ents[a].team]; s.dec_greedy = false;
                     return;
                 }
                 s.pos++; continue;
@@ -543,13 +553,18 @@ static void advance(Slot& s, const Setup& S, int stretch, bool restart, bool tra
             if (s.pk) s.pk_n = pack_actor_row(s.in_sp, fe::ACTOR_SPATIAL, s.pk);   // fused rollout: only the nonzero bytes cross PCIe
             CPA(s, CP_PACK, t4);
             s.need = true; s.ent = a; s.policy = p; s.net = s.net_of[m.game.ents[a].team];
+            s.dec_greedy = false; s.bnet = s.net;
+            if (g_slot_mode && p == P_BUILDER) {
+                s.bnet = s.net = builder_net(s.net_of[m.game.ents[a].team], m.game.ents[a].id);
+                s.dec_greedy = int(uint32_t(m.game.ents[a].id) % N_SLOTS) != g_active_slot;
+            }
             // sentinel gate: a builder that can build an aimed sentinel asks the gate
             // network (P_SENTINEL, on this builder's input) first; "no": a second
             // forward, the builder network, on the same input (play_decision)
             CPT(t5);
             s.gate = !s.msg_only && p == P_BUILDER && sentinel_gate(m.game, a, s.plan4, s.own_launchers, &s.tg, s.gate_build);
             CPA(s, CP_GATE, t5);
-            if (s.gate) s.policy = P_SENTINEL;
+            if (s.gate) { s.policy = P_SENTINEL; s.net = s.net_of[m.game.ents[a].team]; }   // the gate: the base model
             s.sd = sd; s.sd_then = choice ? p : -1;
             if (sd) s.policy = P_GUNNER;
             return;
@@ -629,7 +644,8 @@ static void play_decision(Slot& s, const Setup& S, bool train) {
     const int a = s.ent;
     const bool gate = s.gate;
     auto chooser = [&](int, const float* l, const std::vector<uint8_t>& mk, float& lp) {
-        return s.greedy ? argmax_choice(l, mk, lp) : sample_masked(l, mk, s.rng, lp);
+        const bool g = s.greedy || (s.dec_greedy && s.policy == P_BUILDER);
+        return g ? argmax_choice(l, mk, lp) : sample_masked(l, mk, s.rng, lp);
     };
     CPT(td0);
     // decide_turn: the builder's intention too on its intention turns (recorded with
@@ -653,7 +669,7 @@ static void play_decision(Slot& s, const Setup& S, bool train) {
     // decision with no such head is not recorded.
     int real = 0;
     for (auto& hr : d.records) { int n = 0; for (uint8_t v : hr.mask) n += v != 0; real += n >= 2; }
-    const bool rec = train && s.record && real > 0 && std::uniform_real_distribution<float>(0.f, 1.f)(s.rng) < S.record_p;
+    const bool rec = train && s.record && !(s.dec_greedy && s.policy == P_BUILDER) && real > 0 && std::uniform_real_distribution<float>(0.f, 1.f)(s.rng) < S.record_p;
     if (rec && s.pk && s.store_row < 0) s.store_skipped++;   // fused rollout, store full: played, not recorded
     else if (rec) {
         Sample smp;
@@ -675,7 +691,7 @@ static void play_decision(Slot& s, const Setup& S, bool train) {
         return;
     }
     if (gate && d.actions.empty()) {                 // gate said no: the builder network decides, same input
-        s.gate = false; s.policy = P_BUILDER;
+        s.gate = false; s.policy = P_BUILDER; s.net = s.bnet;
         return;                                      // still waiting (need stays true)
     }
     s.gate = false;
@@ -1709,6 +1725,34 @@ int main(int argc, char** argv) {
     }
     net->to(dev); frozen->to(dev); frozen->eval();
     torch::save(frozen, (run_dir / "frozen.pt").string());
+    // builder slots: 8 builder models (fresh, or INIT / FROZEN with _slotK), frozen copies
+    g_slot_mode = env_int("BUILDER_SLOTS", 0) != 0;
+    const int SLOT_PHASE = std::max(1, env_int("SLOT_PHASE", 500));
+    auto slot_path = [](const std::string& base, int k) {
+        const std::string b = base.size() > 3 && base.compare(base.size() - 3, 3, ".pt") == 0 ? base.substr(0, base.size() - 3) : base;
+        return b + "_slot" + std::to_string(k) + ".pt";
+    };
+    std::vector<Teacher> slot_net, slot_frozen;
+    std::vector<Teacher*> all_nets = {&net, &frozen};
+    if (g_slot_mode) {
+        for (int k = 0; k < N_SLOTS; k++) {
+            slot_net.push_back(Teacher()); slot_frozen.push_back(Teacher());
+            if (const char* init = std::getenv("INIT")) {
+                const std::string sp = slot_path(init, k);
+                if (fs::exists(sp)) torch::load(slot_net[k], sp, torch::Device(torch::kCPU));
+            }
+            copy_model(slot_net[k], slot_frozen[k]);
+            const std::string fp = slot_path(std::getenv("FROZEN") ? std::getenv("FROZEN") : (run_dir / "frozen.pt").string(), k);
+            if ((std::getenv("FROZEN") || start_iter > 0) && fs::exists(fp)) torch::load(slot_frozen[k], fp, torch::Device(torch::kCPU));
+            slot_net[k]->to(dev); slot_frozen[k]->to(dev); slot_frozen[k]->eval();
+            torch::save(slot_frozen[k], slot_path((run_dir / "frozen.pt").string(), k));
+        }
+        for (int k = 0; k < N_SLOTS; k++) all_nets.push_back(&slot_net[k]);
+        for (int k = 0; k < N_SLOTS; k++) all_nets.push_back(&slot_frozen[k]);
+        std::cout << "train: builder slots on: 8 builder models (slot = id % 8), one learns per phase of " << SLOT_PHASE << " iterations" << std::endl;
+    }
+    std::unique_ptr<FusedAdam> opt_slot; int opt_slot_k = -1;
+    std::vector<torch::Tensor> slot_params;
 
     std::vector<torch::Tensor> pol_params, val_params;
     for (auto& kv : net->named_parameters()) (kv.key().rfind("critic", 0) == 0 ? val_params : pol_params).push_back(kv.value());
@@ -1758,6 +1802,17 @@ int main(int argc, char** argv) {
         read_entropy_file(KNOB_PATH, K);
         opt_pol.set_lr(K.actor_lr);
         opt_val.set_lr(K.critic_lr);
+        if (g_slot_mode) {
+            g_active_slot = ((it - 1) / SLOT_PHASE) % N_SLOTS;
+            if (opt_slot_k != g_active_slot) {                // a new phase: that slot's builder network, its own Adam
+                slot_params = slot_net[g_active_slot]->actors[P_BUILDER]->parameters();
+                opt_slot = std::make_unique<FusedAdam>(slot_params, K.actor_lr);
+                opt_slot_k = g_active_slot;
+                std::cout << "  slots       phase: builder slot " << g_active_slot << " learns (iterations "
+                          << ((it - 1) / SLOT_PHASE) * SLOT_PHASE + 1 << ".." << ((it - 1) / SLOT_PHASE + 1) * SLOT_PHASE << ")" << std::endl;
+            }
+            opt_slot->set_lr(K.actor_lr);
+        }
         for (auto& s : slots) if (s.started) s.m.game.max_turns = s.m.win_start + K.game_rounds;   // running games too
         const int EPOCHS = K.epochs;
 
@@ -1787,8 +1842,8 @@ int main(int argc, char** argv) {
         // full games: no stretch limit, no restart (every segment ends terminal);
         // otherwise R more rounds of every running game, cut and bootstrapped
         const PlayStats ps = K.full_games
-            ? play(slots, S, {&net}, dev, /*stretch=*/0, /*restart=*/false, /*train=*/true, &kept, &cstore)
-            : play(slots, S, {&net}, dev, R, /*restart=*/true, /*train=*/true, &kept, &cstore);
+            ? play(slots, S, all_nets, dev, /*stretch=*/0, /*restart=*/false, /*train=*/true, &kept, &cstore)
+            : play(slots, S, all_nets, dev, R, /*restart=*/true, /*train=*/true, &kept, &cstore);
         if (K.full_games) for (auto& s : slots) s.started = false;   // switching back: start staggered games
         if (std::getenv("ROW_HASH")) {
             uint64_t tot = 0; long dec = 0;
@@ -2076,7 +2131,8 @@ int main(int argc, char** argv) {
         auto chunk = [&](const Chunk& C, bool grad, Acc& acc, long n_total,
                          const long* cnt_total, const double* h_mean, int present) -> torch::Tensor {
             const int p = C.p;
-            auto logits = net->logits_split(p, SP.index_select(0, C.rows), SC.index_select(0, C.rows));
+            Teacher& pnet = (g_slot_mode && p == P_BUILDER) ? slot_net[g_active_slot] : net;   // builder samples: the learning slot
+            auto logits = pnet->logits_split(p, SP.index_select(0, C.rows), SC.index_select(0, C.rows));
             torch::Tensor loss = torch::zeros({}, dev);
             for (const ChunkHead& ch : C.heads) {
                 const int head = ch.head;
@@ -2156,12 +2212,14 @@ int main(int argc, char** argv) {
                 // the gradient pass; its sums are the logged ones
                 Acc acc(dev);
                 opt_pol.zero_grad();
+                if (opt_slot) opt_slot->zero_grad();
                 for (const Chunk& C : chunks) {
                     auto loss = chunk(C, true, acc, n_total, cnt_total, split ? h_mean : nullptr, present);
                     if (loss.requires_grad()) loss.backward();
                 }
                 clip_norm(pol_params, CLIP_POL, 0);
                 opt_pol.step();
+                if (opt_slot) { clip_grad_norm_fused(slot_params, CLIP_POL); opt_slot->step(); }
                 // one read-back per minibatch
                 auto r = torch::cat({acc.surr.view({1}), acc.kl.view({1}), acc.clip.view({1}), acc.H}).to(torch::kCPU);
                 const float* rp = r.data_ptr<float>();
@@ -2426,8 +2484,15 @@ ppo_log << it << "," << samples.size() << "," << recs << "," << ended.size() << 
         refusal_log << std::endl;
 
         // ---- checkpoints
-        if (it % env_int("SAVE_EVERY", 10) == 0 || it == iterations) torch::save(net, out);
-        if (it % env_int("SNAP_EVERY", 400) == 0) torch::save(net, (run_dir / ("model_" + std::to_string(it) + ".pt")).string());
+        if (it % env_int("SAVE_EVERY", 10) == 0 || it == iterations) {
+            torch::save(net, out);
+            for (int k = 0; k < int(slot_net.size()); k++) torch::save(slot_net[k], slot_path(out, k));
+        }
+        if (it % env_int("SNAP_EVERY", 400) == 0) {
+            const std::string sn = (run_dir / ("model_" + std::to_string(it) + ".pt")).string();
+            torch::save(net, sn);
+            for (int k = 0; k < int(slot_net.size()); k++) torch::save(slot_net[k], slot_path(sn, k));
+        }
 
         // ---- eval vs frozen: sampled, then greedy (greedy decides promotion)
         if (K.eval_every > 0 && it % K.eval_every == 0) {
@@ -2445,7 +2510,7 @@ ppo_log << it << "," << samples.size() << "," << recs << "," << ended.size() << 
                     if (i == 0 && greedy) s.log = &log0;
                     start_game(s, S);
                 }
-                play(ev_slots, S, {&net, &frozen}, dev, /*stretch=*/0, /*restart=*/false, /*train=*/false, nullptr, nullptr);
+                play(ev_slots, S, all_nets, dev, /*stretch=*/0, /*restart=*/false, /*train=*/false, nullptr, nullptr);
                 long wins = 0, games = 0, ev_draws = 0; double rounds = 0;
                 for (int i = 0; i < K.eval_games; i++) {
                     const fe::Game& g = ev_slots[i].m.game;
@@ -2471,6 +2536,10 @@ ppo_log << it << "," << samples.size() << "," << recs << "," << ended.size() << 
                     if (wr >= PROMOTE) {
                         copy_model(net, frozen);
                         torch::save(frozen, (run_dir / "frozen.pt").string());
+                        for (int k = 0; k < int(slot_net.size()); k++) {
+                            copy_model(slot_net[k], slot_frozen[k]);
+                            torch::save(slot_frozen[k], slot_path((run_dir / "frozen.pt").string(), k));
+                        }
                         promoted = true;
                         std::cout << "  promoting frozen opponent" << std::endl;
                     }
@@ -2481,5 +2550,6 @@ ppo_log << it << "," << samples.size() << "," << recs << "," << ended.size() << 
         }
     }
     torch::save(net, out);
+    for (int k = 0; k < int(slot_net.size()); k++) torch::save(slot_net[k], slot_path(out, k));
     std::cout << "TRAIN COMPLETE checkpoint=" << out << std::endl;
 }
