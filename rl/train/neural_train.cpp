@@ -1892,33 +1892,37 @@ int main(int argc, char** argv) {
                 x.adv = float(a);
             }
         }
-        // ---- sentinel gate (P_SENTINEL): its decisions are rare, so its samples are
-        // carried over iterations (inputs copied to the host) until GATE_MB (800) of
-        // them, then the gate gets its OWN PPO update (after the main one) in
-        // minibatches of GATE_MB. The gate network changes only in that update, so
-        // carried samples stay exactly on-policy however long they wait.
-        std::vector<Sample> gate_batch; torch::Tensor gate_sp, gate_sc;
+        // ---- the binary-decision networks with few samples an iteration: the sentinel
+        // gate (P_SENTINEL, HS_MODE) and the turret self-destruct (P_GUNNER, HG_MODE,
+        // {keep, self-destruct}). Their samples are carried over iterations (inputs
+        // copied to the host) until GATE_MB (800) of them, then each gets its OWN PPO
+        // update (after the main one) in minibatches of GATE_MB. Such a network changes
+        // only in that update, so carried samples stay exactly on-policy however long they wait.
+        struct GateCfg { int p, head; const char* name; const char* what; };
+        static const GateCfg GATES[2] = {{P_SENTINEL, HS_MODE, "gate", "sentinel-gate"},
+                                         {P_GUNNER, HG_MODE, "turret", "turret self-destruct"}};
+        std::vector<Sample> gate_batch[2]; torch::Tensor gate_sp[2], gate_sc[2];
         static const long GATE_MB = env_int("GATE_MB", 800);
-        {
-            static std::vector<Sample> carry; static torch::Tensor csp, csc; static int age = 0;
+        for (int gk = 0; gk < 2; gk++) {
+            static std::vector<Sample> carry[2]; static torch::Tensor csp[2], csc[2]; static int age[2] = {0, 0};
             std::vector<long> rows; std::vector<Sample> rest;
             for (auto& x : samples) {
-                if (x.policy == P_SENTINEL && x.row >= 0) { rows.push_back(x.row); carry.push_back(std::move(x)); }
+                if (x.policy == GATES[gk].p && x.row >= 0) { rows.push_back(x.row); carry[gk].push_back(std::move(x)); }
                 else rest.push_back(std::move(x));
             }
             samples.swap(rest);
             if (!rows.empty()) {
                 auto idx = torch::tensor(rows, torch::kLong).to(g_store.sp.device());
                 auto nsp = g_store.sp.index_select(0, idx).to(torch::kCPU), nsc = g_store.sc.index_select(0, idx).to(torch::kCPU);
-                csp = csp.defined() ? torch::cat({csp, nsp}) : nsp; csc = csc.defined() ? torch::cat({csc, nsc}) : nsc;
+                csp[gk] = csp[gk].defined() ? torch::cat({csp[gk], nsp}) : nsp; csc[gk] = csc[gk].defined() ? torch::cat({csc[gk], nsc}) : nsc;
             }
-            age++;
-            if (long(carry.size()) >= GATE_MB) {
-                gate_batch.swap(carry); gate_sp = csp; gate_sc = csc;
-                std::cout << "  gate: training " << gate_batch.size() << " sentinel-gate samples (collected over " << age << " iterations)" << std::endl;
-                carry.clear(); csp = torch::Tensor(); csc = torch::Tensor(); age = 0;
-            } else if (!carry.empty()) {
-                std::cout << "  gate: " << carry.size() << "/" << GATE_MB << " sentinel-gate samples collected (" << age << " iterations)" << std::endl;
+            age[gk]++;
+            if (long(carry[gk].size()) >= GATE_MB) {
+                gate_batch[gk].swap(carry[gk]); gate_sp[gk] = csp[gk]; gate_sc[gk] = csc[gk];
+                std::cout << "  " << GATES[gk].name << ": training " << gate_batch[gk].size() << " " << GATES[gk].what << " samples (collected over " << age[gk] << " iterations)" << std::endl;
+                carry[gk].clear(); csp[gk] = torch::Tensor(); csc[gk] = torch::Tensor(); age[gk] = 0;
+            } else if (!carry[gk].empty()) {
+                std::cout << "  " << GATES[gk].name << ": " << carry[gk].size() << "/" << GATE_MB << " " << GATES[gk].what << " samples collected (" << age[gk] << " iterations)" << std::endl;
             }
         }
         const auto t_roll = std::chrono::steady_clock::now();
@@ -2167,33 +2171,36 @@ int main(int argc, char** argv) {
                 t_val += std::chrono::duration<double>(tq2 - tq1).count();
             }
         }
-        // ---- the sentinel gate's own PPO update: minibatches of GATE_MB, the same
-        // clipped surrogate and epochs, entropy weight from the entropy file
-        // (sentinel_mode), its own Adam on the gate network only
-        if (!gate_batch.empty()) {
-            static std::unique_ptr<FusedAdam> gopt;
-            auto gate_params = net->actors[P_SENTINEL]->parameters();
-            if (!gopt) gopt = std::make_unique<FusedAdam>(gate_params, K.actor_lr);
-            gopt->set_lr(K.actor_lr);
-            const long n = long(gate_batch.size());
+        // ---- their own PPO updates: minibatches of GATE_MB, the same clipped surrogate
+        // and epochs, entropy weight from the entropy file (sentinel_mode / gunner_mode),
+        // their own Adam on that network only. Both decisions use the head's first two
+        // options (the turret's third option is masked), so a 2-way softmax is exact.
+        for (int gk = 0; gk < 2; gk++) {
+            if (gate_batch[gk].empty()) continue;
+            const int GP = GATES[gk].p, GH = GATES[gk].head;
+            static std::unique_ptr<FusedAdam> gopt[2];
+            auto gate_params = net->actors[GP]->parameters();
+            if (!gopt[gk]) gopt[gk] = std::make_unique<FusedAdam>(gate_params, K.actor_lr);
+            gopt[gk]->set_lr(K.actor_lr);
+            const long n = long(gate_batch[gk].size());
             std::vector<long> ch(n); std::vector<float> olp(n), adv(n);
             for (long i = 0; i < n; i++) {
-                const Rec& rc = gate_batch[i].recs[0];
-                ch[i] = rc.choice; olp[i] = rc.old_logp; adv[i] = gate_batch[i].adv;
+                const Rec& rc = gate_batch[gk][i].recs[0];
+                ch[i] = rc.choice; olp[i] = rc.old_logp; adv[i] = gate_batch[gk][i].adv;
             }
-            auto GSP = gate_sp.to(dev), GSC = gate_sc.to(dev);
+            auto GSP = gate_sp[gk].to(dev), GSC = gate_sc[gk].to(dev);
             auto GCH = torch::tensor(ch, torch::kLong).to(dev), GOLP = torch::tensor(olp).to(dev), GADV = torch::tensor(adv).to(dev);
             std::vector<long> ord(n); std::iota(ord.begin(), ord.end(), 0);
-            std::mt19937 gshuf(uint32_t(it) * 40503u + 7u);
+            std::mt19937 gshuf(uint32_t(it) * 40503u + 7u + uint32_t(gk));
             double gsurr = 0, gent = 0, gkl = 0; long gsteps = 0;
-            const double coef = K.head_entropy[HS_MODE];
+            const double coef = K.head_entropy[GH];
             for (int ep = 0; ep < EPOCHS; ep++) {
                 std::shuffle(ord.begin(), ord.end(), gshuf);
                 for (long b0 = 0; b0 < n; b0 += GATE_MB) {
                     const long b1 = std::min(n, b0 + GATE_MB);
                     auto ix = torch::tensor(std::vector<long>(ord.begin() + b0, ord.begin() + b1), torch::kLong).to(dev);
-                    auto lg = net->logits_split(P_SENTINEL, GSP.index_select(0, ix), GSC.index_select(0, ix))
-                                  .narrow(1, head_offset(P_SENTINEL, HS_MODE), 2);
+                    auto lg = net->logits_split(GP, GSP.index_select(0, ix), GSC.index_select(0, ix))
+                                  .narrow(1, head_offset(GP, GH), 2);
                     auto lsm = torch::log_softmax(lg, 1);
                     auto new_lp = lsm.gather(1, GCH.index_select(0, ix).view({-1, 1})).squeeze(1);
                     auto log_ratio = new_lp - GOLP.index_select(0, ix);
@@ -2202,19 +2209,19 @@ int main(int argc, char** argv) {
                     auto surr = torch::min(ratio * A, torch::clamp(ratio, 1 - CLIP_EPS, 1 + CLIP_EPS) * A).mean();
                     auto H = -(lsm.exp() * lsm).sum(1).mean();
                     auto loss = -surr - coef * H;
-                    gopt->zero_grad();
+                    gopt[gk]->zero_grad();
                     loss.backward();
                     clip_grad_norm_fused(gate_params, CLIP_POL);
-                    gopt->step();
+                    gopt[gk]->step();
                     gsurr += surr.item<double>(); gent += H.item<double>();
                     gkl += ((ratio - 1) - log_ratio).mean().item<double>(); gsteps++;
                 }
             }
             torch::NoGradGuard ng;
-            auto pl = torch::softmax(net->logits_split(P_SENTINEL, GSP, GSC).narrow(1, head_offset(P_SENTINEL, HS_MODE), 2), 1);
-            std::cout << std::defaultfloat << std::setprecision(4) << "  gate: update " << gsteps << " steps x " << GATE_MB << ": surrogate " << gsurr / std::max(1L, gsteps)
+            auto pl = torch::softmax(net->logits_split(GP, GSP, GSC).narrow(1, head_offset(GP, GH), 2), 1);
+            std::cout << std::defaultfloat << std::setprecision(4) << "  " << GATES[gk].name << ": update " << gsteps << " steps x " << GATE_MB << ": surrogate " << gsurr / std::max(1L, gsteps)
                       << "  entropy " << gent / std::max(1L, gsteps) << "  kl " << gkl / std::max(1L, gsteps)
-                      << "  P(place) now " << pl.select(1, 1).mean().item<double>() << " (placed in the batch: "
+                      << "  P(" << (gk ? "self-destruct" : "place") << ") now " << pl.select(1, 1).mean().item<double>() << " (in the batch: "
                       << std::count(ch.begin(), ch.end(), 1L) << "/" << n << ")" << std::endl;
         }
         const auto t_upd = std::chrono::steady_clock::now();
