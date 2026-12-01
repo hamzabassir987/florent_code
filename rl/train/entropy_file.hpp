@@ -65,8 +65,8 @@ struct Knobs {
     // the critic's value moved by >= swing_threshold over swing_window rounds;
     // the latest state kept at least swing_lookback rounds before it (states are
     // kept every snap_every rounds of every training game, ~0.5 MB each).
-    float snap_event = 0.f, snap_swing = 0.f;
-    int snap_repeat = 8;
+    float snap_event = 0.f, snap_swing = 0.f;   // old event / swing states: off (no longer read from the file)
+    int snap_repeat = 1;
     float swing_threshold = 0.4f;
     int swing_window = 10, swing_lookback = 30, snap_every = 20;
     int snap_mb = 2000;        // the saved states' memory budget (oldest dropped first)
@@ -79,6 +79,15 @@ struct Knobs {
     // Ti reward: ti_shaping * (this round's Ti collected by A - by B) / 1000 per
     // round (team A's view; B gets the negative), added to the +-1 result, never taken back
     float ti_shaping = 0.f;
+    // builder slots (neural_train): builder_slots 1 at the start of a run turns them on
+    // (8 builder models by spawn order, one learns per phase); slot_phase counted
+    // iterations a phase (an iteration counts when the learning slot made >= slot_min
+    // recorded decisions); slot_snap_p: chance to keep the state when a builder first
+    // knows its slot; slot_snap_share: share of saved-state starts from the learning
+    // slot's states. All but builder_slots apply live.
+    bool builder_slots = false;
+    int slot_phase = 400, slot_min = 200;
+    float slot_snap_p = 0.5f, slot_snap_share = 0.5f;
 };
 
 // Ore radius for one game: uniform in ore_radius_min..ore_radius (deterministic in
@@ -111,18 +120,18 @@ inline bool read_entropy_file(const std::string& path, Knobs& k) {
         if (key == "eval_every") { k.eval_every = std::max(0, int(v)); return; }
         if (key == "eval_games") { k.eval_games = std::max(2, int(v)); return; }
         if (key == "full_games") { k.full_games = v != 0; return; }
-        if (key == "snap_event") { k.snap_event = std::clamp(float(v), 0.f, 1.f); return; }
-        if (key == "snap_swing") { k.snap_swing = std::clamp(float(v), 0.f, 1.f); return; }
         if (key == "snap_repeat") { k.snap_repeat = std::clamp(int(v), 1, 64); return; }
-        if (key == "swing_threshold") { k.swing_threshold = std::max(0.f, float(v)); return; }
-        if (key == "swing_window") { k.swing_window = std::clamp(int(v), 1, 200); return; }
-        if (key == "swing_lookback") { k.swing_lookback = std::clamp(int(v), 0, 300); return; }
         if (key == "snap_every") { k.snap_every = std::clamp(int(v), 1, 100); return; }
         if (key == "snap_mb") { k.snap_mb = std::max(0, int(v)); return; }
         if (key == "fresh_share") { k.fresh_share = std::clamp(float(v), 0.f, 1.f); return; }
         if (key == "snap_random_p") { k.snap_random_p = std::clamp(float(v), 0.f, 1.f); return; }
         if (key == "snap_mirror") { k.snap_mirror = v != 0; return; }
         if (key == "ti_shaping") { k.ti_shaping = std::max(0.f, float(v)); return; }
+        if (key == "builder_slots") { k.builder_slots = v != 0; return; }
+        if (key == "slot_phase") { k.slot_phase = std::max(1, int(v)); return; }
+        if (key == "slot_min") { k.slot_min = std::max(0, int(v)); return; }
+        if (key == "slot_snap_p") { k.slot_snap_p = std::clamp(float(v), 0.f, 1.f); return; }
+        if (key == "slot_snap_share") { k.slot_snap_share = std::clamp(float(v), 0.f, 1.f); return; }
         for (int h = 0; h < NUM_HEAD_IDS; h++)
             if (key == HEAD_NAMES[h]) { k.head_entropy[h] = float(v); return; }
         std::cerr << "entropy_file: unknown field '" << key << "', ignored\n";

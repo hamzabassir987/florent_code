@@ -40,7 +40,9 @@ pit_share 0.15
 eval_every 50
 eval_games 200
 
-# target entropy per head (defaults 0.008)
+# target entropy per head (defaults 0.008). Not listed: heads that never train
+# (builder_destroy: builders do not destroy; gunner_fire / gunner_rotate: no gunners;
+# sentinel_fire: scripted). gunner_mode is the turret self-destruct decision.
 core_spawn         0.007
 core_convert       0.007
 builder_mode       0.007
@@ -50,33 +52,15 @@ builder_build_tile 0.007
 builder_build_dir  0.007
 builder_attack     0.007
 builder_heal       0.007
-builder_destroy    0.007
-gunner_mode        0.007
-gunner_fire        0.007
-gunner_rotate      0.007
+builder_msg        0.007
+gunner_mode        0.03
 sentinel_mode      0.007
-sentinel_fire      0.007
 launcher_mode      0.007
 launcher_bot       0.007
 launcher_dest      0.007
-builder_msg        0.007
 
-# start-state curriculum: shares of new training games that start from a saved
-# mid-game state instead of round 0 (the rest: normal games). Each state is
-# played snap_repeat times; the copies diverge through their own sampling.
-#   snap_event: states where something happened (a sentinel placed, a core under
-#     60% HP, an enemy builder by a core for 3 rounds, a Voltium harvester lost)
-#   snap_swing: the critic's value moved by >= swing_threshold over swing_window
-#     rounds -> the state kept >= swing_lookback rounds before (every snap_every)
-#   snap_mb: memory for the saved states (~0.5 MB each; oldest dropped first).
-#     Swing detection also keeps a state every snap_every rounds of every game
-#     (~1 GB for 200 games at snap_every 20)
-snap_event 0
-snap_swing 0
-snap_repeat 1
-# swing_threshold 0.4
-# swing_window 10
-# swing_lookback 30
+# saved states: snap_every rounds between captures, snap_mb their memory budget
+# (~0.5 MB each, oldest dropped first)
 snap_every 20
 snap_mb 1500
 
@@ -98,3 +82,17 @@ ti_shaping 0.25
 # lines with only 1-tile gaps (about a quarter of the generated maps together)
 maze_share 0.15
 squeeze_share 0.15
+
+# builder slots: 8 builder models by spawn order (the k-th builder a core spawns is
+# slot k % 8), one learns per phase, the others play greedy; the base model (core,
+# launchers, gate, turrets) always learns. builder_slots is read at the start of a
+# run; the rest apply live.
+#   slot_phase: counted iterations a phase (an iteration counts when the learning
+#     slot made >= slot_min recorded decisions)
+#   slot_snap_p: chance to keep the state when a builder first knows its slot
+#   slot_snap_share: share of the saved-state starts from the learning slot's states
+builder_slots 1
+slot_phase 400
+slot_min 200
+slot_snap_p 0.5
+slot_snap_share 0.5

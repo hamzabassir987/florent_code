@@ -85,13 +85,13 @@ using namespace florent_rl;
 namespace fs = std::filesystem;
 
 static int env_int(const char* k, int d) { const char* v = std::getenv(k); return v ? std::atoi(v) : d; }
-// ---- builder slots (BUILDER_SLOTS=1): 8 builder models, slot = spawn order % 8 (the
+// ---- builder slots (entropy_file builder_slots 1): 8 builder models, slot = spawn order % 8 (the
 // core announces it on the team bus, ObsMemory::my_slot), plus the
 // base model (core, launchers, sentinel gate, turrets). Nets: 0 live base, 1 frozen
 // base, 2..9 live slots, 10..17 frozen slots. Each phase one slot learns (samples,
 // recorded); the other slots play greedy and are not recorded; the base always
-// learns. A phase lasts SLOT_PHASE (500) iterations in which the learning slot made
-// at least SLOT_MIN (200) recorded decisions (a slot that rarely exists, e.g. the 8th
+// learns. A phase lasts slot_phase (entropy_file, 400) iterations in which the learning slot made
+// at least slot_min (200) recorded decisions (a slot that rarely exists, e.g. the 8th
 // builder, takes longer). The phase state is kept in RUN/slot_phase.txt.
 constexpr int N_SLOTS = 8;
 static bool g_slot_mode = false;
@@ -383,7 +383,7 @@ static void check_events(Slot& s) {
     s.snap_new.push_back(std::move(sn));
 }
 
-static float g_slot_snap_share = 0.5f, g_slot_snap_p = 0.5f;   // SLOT_SNAP_SHARE / SLOT_SNAP_P
+static float g_slot_snap_share = 0.5f, g_slot_snap_p = 0.5f;   // entropy_file slot_snap_share / slot_snap_p
 static bool start_from_snapshot(Slot& s, const Setup& S) {
     if (!s.snap_ok) return false;
     // builder slots: a share of the saved-state starts from the learning slot's spawn states
@@ -1768,10 +1768,7 @@ int main(int argc, char** argv) {
     net->to(dev); frozen->to(dev); frozen->eval();
     torch::save(frozen, (run_dir / "frozen.pt").string());
     // builder slots: 8 builder models (fresh, or INIT / FROZEN with _slotK), frozen copies
-    g_slot_mode = env_int("BUILDER_SLOTS", 0) != 0;
-    if (const char* v = std::getenv("SLOT_SNAP_SHARE")) g_slot_snap_share = float(std::atof(v));
-    if (const char* v = std::getenv("SLOT_SNAP_P")) g_slot_snap_p = float(std::atof(v));
-    const int SLOT_PHASE = std::max(1, env_int("SLOT_PHASE", 500));
+    g_slot_mode = K.builder_slots;                       // entropy_file builder_slots (at the start of the run)
     auto slot_path = [](const std::string& base, int k) {
         const std::string b = base.size() > 3 && base.compare(base.size() - 3, 3, ".pt") == 0 ? base.substr(0, base.size() - 3) : base;
         return b + "_slot" + std::to_string(k) + ".pt";
@@ -1793,10 +1790,9 @@ int main(int argc, char** argv) {
         }
         for (int k = 0; k < N_SLOTS; k++) all_nets.push_back(&slot_net[k]);
         for (int k = 0; k < N_SLOTS; k++) all_nets.push_back(&slot_frozen[k]);
-        std::cout << "train: builder slots on: 8 builder models (slot = spawn order % 8, announced by the core), one learns per phase of " << SLOT_PHASE << " counted iterations" << std::endl;
+        std::cout << "train: builder slots on: 8 builder models (slot = spawn order % 8, announced by the core), one learns per phase of " << K.slot_phase << " counted iterations (entropy_file slot_phase)" << std::endl;
     }
     std::unique_ptr<FusedAdam> opt_slot; int opt_slot_k = -1;
-    const int SLOT_MIN = env_int("SLOT_MIN", 200);
     int slot_phase_k = 0, slot_phase_done = 0;           // the learning slot, its counted iterations
     const fs::path slot_phase_file = run_dir / "slot_phase.txt";
     if (g_slot_mode && start_iter > 0 && fs::exists(slot_phase_file)) {
@@ -1851,6 +1847,7 @@ int main(int argc, char** argv) {
         K.actor_lr = sched_lr;
         K.critic_lr = sched_lr;
         read_entropy_file(KNOB_PATH, K);
+        g_slot_snap_share = K.slot_snap_share; g_slot_snap_p = K.slot_snap_p;   // live
         opt_pol.set_lr(K.actor_lr);
         opt_val.set_lr(K.critic_lr);
         if (g_slot_mode) {
@@ -1859,7 +1856,7 @@ int main(int argc, char** argv) {
                 slot_params = slot_net[g_active_slot]->actors[P_BUILDER]->parameters();
                 opt_slot = std::make_unique<FusedAdam>(slot_params, K.actor_lr);
                 opt_slot_k = g_active_slot;
-                std::cout << "  slots       phase: builder slot " << g_active_slot << " learns (" << slot_phase_done << "/" << SLOT_PHASE << " iterations done)" << std::endl;
+                std::cout << "  slots       phase: builder slot " << g_active_slot << " learns (" << slot_phase_done << "/" << K.slot_phase << " iterations done)" << std::endl;
             }
             opt_slot->set_lr(K.actor_lr);
         }
@@ -2442,11 +2439,11 @@ int main(int argc, char** argv) {
         long recs = 0; for (auto& x : samples) recs += long(x.recs.size());
         if (g_slot_mode) {                                   // the phase: count this iteration if the learning slot played enough
             long nb = 0; for (auto& x : samples) nb += x.policy == P_BUILDER;
-            const bool counted = nb >= SLOT_MIN;
+            const bool counted = nb >= K.slot_min;
             if (counted) slot_phase_done++;
             std::cout << "  slots       learning slot " << slot_phase_k << ": " << nb << " recorded decisions"
-                      << (counted ? "" : " (too few: this iteration does not count)") << ", phase " << slot_phase_done << "/" << SLOT_PHASE << std::endl;
-            if (slot_phase_done >= SLOT_PHASE) { slot_phase_k = (slot_phase_k + 1) % N_SLOTS; slot_phase_done = 0; }
+                      << (counted ? "" : " (too few: this iteration does not count)") << ", phase " << slot_phase_done << "/" << K.slot_phase << std::endl;
+            if (slot_phase_done >= K.slot_phase) { slot_phase_k = (slot_phase_k + 1) % N_SLOTS; slot_phase_done = 0; }
             std::ofstream f(slot_phase_file); f << slot_phase_k << " " << slot_phase_done << "\n";
         }
         const double pl_mean = pl_sum / std::max(1, n_steps), ent_mean = ent_sum / std::max(1, n_steps);
