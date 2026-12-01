@@ -60,3 +60,8 @@ int rl_conveyor_end_ok(fe::Game* g, int a, int x, int y, int d) { return conveyo
 int rl_spike(fe::Game* g, int a, int* xy, int first) { Candidate c; if (!spike_action(*g, a, c, first != 0)) return 0; xy[0] = c.a; xy[1] = c.b; return 1; }
 int rl_apply(fe::Game* g, int a, int kind, int p, int q, int r, int s) { Candidate c{ActionKind(kind), p, q, r, s}; return apply_candidate(*g, a, c); }
 }
+
+extern "C" int rl_crossing_launcher(const uint8_t* terrain, int W, int H, int x, int y) {
+    florent_rl::Targets t; t.terrain = terrain; t.tw = W; t.th = H;
+    return florent_rl::crossing_launcher(x, y, &t) ? 1 : 0;
+}

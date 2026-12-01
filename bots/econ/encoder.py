@@ -302,7 +302,7 @@ class ObsMemory:
         vo = sum(1 for t in range(W * self.H) if self.bld_id[t] >= 0 and self.bld_team[t] == team
                  and self.bld_type[t] == HARVESTER and self.terrain[t] == T_ORE_VO)
         return {"core": core, "bld": bld, "own_turrets": self.own_count(GUNNER) + self.own_count(SENTINEL),
-                "own_vo_harvesters": vo}
+                "own_vo_harvesters": vo, "terrain": self.terrain, "W": W, "H": self.H}
 
     def extra_bits(self):
         return (self.sym + 1) << 28 if self.sym >= 0 else 0

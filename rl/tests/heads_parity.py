@@ -90,6 +90,7 @@ class EngineCt:
     def can_move(self, d): return self.L.fe_can_move(self.g, self.a, self._dir(d)) == 0
     def can_heal(self, p): return self.L.fe_can_heal(self.g, self.a, p.x, p.y) == 0
     def can_destroy(self, p): return self.L.fe_can_destroy(self.g, self.a, p.x, p.y) == 0
+    def destroy(self, p): return self.L.fe_destroy(self.g, self.a, p.x, p.y)   # decide's HB_DSTEP acts right away
     def can_rotate(self, d): return self.L.fe_can_rotate(self.g, self.a, self._dir(d)) == 0
 
     def can_fire(self, p):
@@ -185,7 +186,7 @@ def main():
     L = lib()
     rng = random.Random(seed)
     stats = {"turns": 0, "records": 0, "mismatch": 0, "skips": 0, "spikes": 0, "actions": 0}
-    by_head = [0] * 18
+    by_head = [0] * len(H.HEAD_SIZE)
     for gi in range(games):
         g = ctypes.c_void_p(L.fe_new())
         assert L.fe_load_map(g, mp.encode())

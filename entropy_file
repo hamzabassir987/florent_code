@@ -60,6 +60,7 @@ launcher_mode      0.007
 launcher_bot       0.007
 launcher_dest      0.007
 builder_msg        0.007
+builder_dstep      0.007
 
 # start-state curriculum: shares of new training games that start from a saved
 # mid-game state instead of round 0 (the rest: normal games). Each state is

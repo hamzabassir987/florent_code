@@ -39,10 +39,12 @@ enum HeadId : int {
     HL_BOT,            // 8: neighbours, row-major over dy, dx in [-1, 1]
     HL_DEST,           // 120: row-major over dy, dx in [-5, 5], centre excluded
     HB_MSG,            // 10: the builder's intention, one of MSG_BITS, chosen every MSG_PERIOD rounds
+    HB_DSTEP,          // 5: destroy first (free, no cooldown): none, or the N / E / S / W tile; then the
+                       //    other builder heads decide on the masks without that building
     NUM_HEAD_IDS
 };
 
-constexpr int HEAD_SIZE[NUM_HEAD_IDS] = {13, 5, 6, 4, 9, 4, 8, 4, 4, 4, 3, 5, 8, 2, 5, 2, 8, 120, 10};
+constexpr int HEAD_SIZE[NUM_HEAD_IDS] = {13, 5, 6, 4, 9, 4, 8, 4, 4, 4, 3, 5, 8, 2, 5, 2, 8, 120, 10, 5};
 
 // Policy (model) per acting type, and the heads each policy owns, in logit order.
 enum PolicyId : int { P_CORE = 0, P_BUILDER, P_GUNNER, P_SENTINEL, P_LAUNCHER, NUM_POLICIES };
@@ -97,7 +99,12 @@ struct Targets {   // (fill with targets_from_memory, rl/sim/florent_game.hpp)
     std::vector<int> bld;       // known enemy building tiles (core included)
     int own_turrets = 0;        // own gunners + sentinels known
     int own_vo_harvesters = 0;  // own harvesters known on Voltium ore (sentinels need ammo: built only while > 0)
+    const uint8_t* terrain = nullptr;   // the unit's remembered terrain (fe::ObsTerrain codes), W x H
+    int tw = 0, th = 0;
 };
+
+// A launcher at (lx, ly) throws across terrain a builder cannot walk (kept: not destroyable)
+bool crossing_launcher(int lx, int ly, const Targets* tg);
 
 // Does the unit have any legal action besides waiting? (if not: no forward)
 bool has_choice(const fe::Game& g, int actor, const int8_t* plan4 = nullptr, int own_launchers = -1, const Targets* tg = nullptr);

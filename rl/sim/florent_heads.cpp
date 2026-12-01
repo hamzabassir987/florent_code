@@ -15,7 +15,7 @@ static bool directional(int t) { return t == CONVEYOR || t == SPLITTER || t == G
 
 static const std::vector<int> HEADS[NUM_POLICIES] = {
     {HC_SPAWN, HC_CONVERT},
-    {HB_MODE, HB_MOVE, HB_BTYPE, HB_BTILE, HB_BDIR, HB_ATTACK, HB_HEAL, HB_DESTROY, HB_MSG},
+    {HB_MODE, HB_MOVE, HB_BTYPE, HB_BTILE, HB_BDIR, HB_ATTACK, HB_HEAL, HB_DESTROY, HB_MSG, HB_DSTEP},
     {HG_MODE, HG_FIRE, HG_ROTATE},
     {HS_MODE, HS_FIRE},
     {HL_MODE, HL_BOT, HL_DEST},
@@ -95,12 +95,51 @@ static bool enemy_spike_near(const Game& g, int a, int x, int y) {
     }
     return false;
 }
-// destroy: only our own barrier or mine, or our own spike with no visible enemy (building or builder) on its
-// 8 neighbours (it hits nothing, yet costs +10% on every price). Same in heads.py.
-static bool idle_own_spike(const Game& g, int a, int x, int y) {
+// A launcher that throws across terrain a builder cannot walk (a pit, a wall): some
+// known landable tile within its throw range (distance^2 26) is not reachable on
+// foot from the launcher's 8 neighbours inside a 17x17 box around it (remembered
+// terrain; unknown tiles count as walkable). Same in heads.py.
+bool crossing_launcher(int lx, int ly, const Targets* tg) {
+    if (!tg || !tg->terrain) return true;              // no memory: keep it
+    const int W = tg->tw, H = tg->th, R = 8, S = 2 * R + 1;
+    auto walk = [&](int x, int y) { const int t = tg->terrain[y * W + x]; return t != fe::T_WALL && t != fe::T_VOID; };
+    std::vector<uint8_t> seen(S * S, 0); std::vector<int> q;
+    for (int k = 1; k <= 8; k++) {
+        const int x = lx + DX[k], y = ly + DY[k];
+        if (x < 0 || y < 0 || x >= W || y >= H || !walk(x, y)) continue;
+        const int c = (y - ly + R) * S + (x - lx + R);
+        if (!seen[c]) { seen[c] = 1; q.push_back(c); }
+    }
+    for (size_t h = 0; h < q.size(); h++) {
+        const int cx = q[h] % S, cy = q[h] / S;
+        static const int NX[4] = {0, 1, 0, -1}, NY[4] = {-1, 0, 1, 0};
+        for (int k = 0; k < 4; k++) {
+            const int nx = cx + NX[k], ny = cy + NY[k];
+            if (nx < 0 || ny < 0 || nx >= S || ny >= S) continue;
+            const int x = lx + nx - R, y = ly + ny - R;
+            if (x < 0 || y < 0 || x >= W || y >= H || (x == lx && y == ly) || !walk(x, y)) continue;
+            const int c = ny * S + nx;
+            if (!seen[c]) { seen[c] = 1; q.push_back(c); }
+        }
+    }
+    for (int dy = -5; dy <= 5; dy++) for (int dx = -5; dx <= 5; dx++) {
+        if (dx * dx + dy * dy > 26 || (dx == 0 && dy == 0)) continue;
+        const int x = lx + dx, y = ly + dy;
+        if (x < 0 || y < 0 || x >= W || y >= H) continue;
+        const int t = tg->terrain[y * W + x];
+        if (t == fe::T_UNKNOWN || t == fe::T_WALL || t == fe::T_VOID) continue;
+        if (!seen[(dy + R) * S + (dx + R)]) return true;
+    }
+    return false;
+}
+// destroy: only our own barrier or mine, our own launcher that does not cross
+// unwalkable terrain, or our own spike with no visible enemy (building or builder)
+// on its 8 neighbours (it hits nothing, yet costs +10% on every price). Same in heads.py.
+static bool destroyable(const Game& g, int a, int x, int y, const Targets* tg) {
     const int b = g.tile_building(a, x, y);
     if (b < 0 || g.ents[b].team != g.ents[a].team) return false;
     if (g.ents[b].type == BARRIER || g.ents[b].type == MINE) return true;   // our barriers / mines: always
+    if (g.ents[b].type == LAUNCHER) return !crossing_launcher(x, y, tg);
     if (g.ents[b].type != SPIKE) return false;
     for (int k = 1; k <= 8; k++) {
         const int xx = x + DX[k], yy = y + DY[k];
@@ -146,7 +185,7 @@ static void builder_opts(const Game& g, int a, BuilderOpts& o, const int8_t* pla
         const int hb = in ? g.tile_building(a, o.tx[i], o.ty[i]) : -1;
         const bool own_spike = hb >= 0 && g.ents[hb].type == SPIKE && g.ents[hb].team == e.team;
         o.heal[i] = in && (!spiked || own_spike) && g.can_heal(a, o.tx[i], o.ty[i]) == OK;
-        o.destroy[i] = in && idle_own_spike(g, a, o.tx[i], o.ty[i]) && g.can_destroy(a, o.tx[i], o.ty[i]) == OK;
+        o.destroy[i] = in && destroyable(g, a, o.tx[i], o.ty[i], tg) && g.can_destroy(a, o.tx[i], o.ty[i]) == OK;
         for (int t = 0; t < 9; t++) {
             int type = BUILD_ORDER[t];
             if (!in) continue;
@@ -426,6 +465,23 @@ Decision decide(const Game& g, int a, const float* logits, const Chooser& choose
                 }
             }
         }
+        // destroy first (HB_DSTEP): free and no cooldown, so the builder still moves or
+        // acts this turn; the other heads then decide on the masks without that building
+        if (any(o.destroy, 4)) {
+            uint8_t dm[5] = {1, o.destroy[0], o.destroy[1], o.destroy[2], o.destroy[3]};
+            const int k = run(HB_DSTEP, vec(dm, 5));
+            if (k > 0) {
+                const int x = o.tx[k - 1], y = o.ty[k - 1];
+                const int b = g.tile_building(a, x, y);
+                const int ol = own_launchers >= 0 && b >= 0 && g.ents[b].type == LAUNCHER ? own_launchers - 1 : own_launchers;
+                d.actions.push_back({ActionKind::Destroy, x, y});
+                Game g2 = g;
+                g2.destroy(a, x, y);
+                o = BuilderOpts();
+                builder_opts(g2, a, o, plan4, ol, tg);
+            }
+        }
+        for (int i = 0; i < 4; i++) o.destroy[i] = 0;    // destroy is HB_DSTEP's (the mode's option stays masked)
         // sentinels are the gate's decision (decide_gate), never the builder heads'
         for (int i = 0; i < 4; i++) for (int dd = 0; dd < 8; dd++) o.build[4][i][dd] = 0;
         uint8_t bt[9] = {0};
