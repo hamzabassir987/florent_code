@@ -427,6 +427,13 @@ bool destruct_turn(const Game& g, int a, bool first_turn) {
             const int c = g.pit_axis == 0 ? e.x : e.y;
             if (c == g.pit_at - 1 || c == g.pit_at + g.pit_w) return false;
         }
+        // only an idle launcher: no own builder on its 8 neighbours (nothing to throw)
+        for (int k = 1; k <= 8; k++) {
+            const int x = e.x + DX[k], y = e.y + DY[k];
+            if (!g.inb(x, y)) continue;
+            const int u = g.bot[g.idx(x, y)];
+            if (u >= 0 && g.ents[u].team == e.team) return false;
+        }
         return true;
     }
     if (first_turn) return false;

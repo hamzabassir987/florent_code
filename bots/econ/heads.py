@@ -591,6 +591,15 @@ def destruct_turn(api, first_turn=False):
             c = p.x if pit[0] == "x" else p.y
             if c == pit[1] - 1 or c == pit[1] + pit[2]:
                 return False
+        # only an idle launcher: no own builder on its 8 neighbours (nothing to throw)
+        p, me = ct.get_position(), ct.get_team()
+        for k in range(1, 9):
+            x, y = p.x + DXY[k][0], p.y + DXY[k][1]
+            if not api.inb(x, y):
+                continue
+            u = _safe(lambda: ct.get_tile_builder_bot_id(api.P(x, y)))
+            if u is not None and ct.get_team(u) == me:
+                return False
         return True
     if first_turn:
         return False

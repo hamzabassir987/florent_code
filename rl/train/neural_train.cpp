@@ -163,6 +163,7 @@ struct Sample {
     long row = -1;                 // row in the sample store
     std::vector<Rec> recs;
     float adv = 0;
+    int8_t utype = -1;             // the deciding unit's type (turret samples: spike / launcher, for the log)
 };
 
 // One team-round of a game segment (team-0 frame for the value).
@@ -656,7 +657,7 @@ static void play_decision(Slot& s, const Setup& S, bool train) {
     if (rec && s.pk && s.store_row < 0) s.store_skipped++;   // fused rollout, store full: played, not recorded
     else if (rec) {
         Sample smp;
-        smp.policy = s.policy; smp.team = m.game.ents[a].team;
+        smp.policy = s.policy; smp.team = m.game.ents[a].team; smp.utype = int8_t(m.game.ents[a].type);
         smp.seg = int(s.segs.size()) - 1; smp.rnd = int(s.segs.back().rounds.size()) - 1;
         for (auto& hr : d.records) {
             int n = 0; for (uint8_t v : hr.mask) n += v != 0;
@@ -1693,6 +1694,14 @@ int main(int argc, char** argv) {
     const fs::path run_dir = fs::path(out).parent_path().empty() ? fs::path(".") : fs::path(out).parent_path();
     Teacher net, frozen;
     if (const char* init = std::getenv("INIT")) { torch::load(net, init, torch::Device(torch::kCPU)); std::cout << "train: loaded " << init << std::endl; }
+    if (std::getenv("RESET_TURRET") && std::atoi(std::getenv("RESET_TURRET")) != 0) {
+        // the turret self-destruct network (P_GUNNER) back to fresh weights; nothing else uses it
+        Teacher fresh;
+        torch::NoGradGuard ng;
+        auto dst = net->actors[P_GUNNER]->parameters(), src = fresh->actors[P_GUNNER]->parameters();
+        for (size_t i = 0; i < dst.size(); i++) dst[i].copy_(src[i]);
+        std::cout << "train: turret network (P_GUNNER) reset to fresh weights" << std::endl;
+    }
     copy_model(net, frozen);
     {
         const std::string fp = std::getenv("FROZEN") ? std::getenv("FROZEN") : (run_dir / "frozen.pt").string();
@@ -2183,21 +2192,32 @@ int main(int argc, char** argv) {
             if (!gopt[gk]) gopt[gk] = std::make_unique<FusedAdam>(gate_params, K.actor_lr);
             gopt[gk]->set_lr(K.actor_lr);
             const long n = long(gate_batch[gk].size());
-            std::vector<long> ch(n); std::vector<float> olp(n), adv(n);
+            std::vector<long> ch(n); std::vector<float> olp(n), adv(n), wt(n, 1.f);
+            long n1 = 0, n_spike = 0, n_launch = 0;
             for (long i = 0; i < n; i++) {
                 const Rec& rc = gate_batch[gk][i].recs[0];
                 ch[i] = rc.choice; olp[i] = rc.old_logp; adv[i] = gate_batch[gk][i].adv;
+                n1 += ch[i] == 1;
+                n_spike += gate_batch[gk][i].utype == fe::SPIKE; n_launch += gate_batch[gk][i].utype == fe::LAUNCHER;
             }
+            // the turret: both choices weigh the same in the surrogate (self-destructs are
+            // rare): weight n / (2 * count of that choice); BALANCE_TURRET=0 turns it off
+            static const bool BAL = env_int("BALANCE_TURRET", 1) != 0;
+            if (gk == 1 && BAL && n1 > 0 && n1 < n)
+                for (long i = 0; i < n; i++) wt[i] = float(double(n) / (2.0 * double(ch[i] == 1 ? n1 : n - n1)));
             auto GSP = gate_sp[gk].to(dev), GSC = gate_sc[gk].to(dev);
             auto GCH = torch::tensor(ch, torch::kLong).to(dev), GOLP = torch::tensor(olp).to(dev), GADV = torch::tensor(adv).to(dev);
+            auto GWT = torch::tensor(wt).to(dev);
             std::vector<long> ord(n); std::iota(ord.begin(), ord.end(), 0);
             std::mt19937 gshuf(uint32_t(it) * 40503u + 7u + uint32_t(gk));
             double gsurr = 0, gent = 0, gkl = 0; long gsteps = 0;
             const double coef = K.head_entropy[GH];
+            // at most 10 steps an update (as the main update): minibatch max(GATE_MB, n / 10)
+            const long MB = std::max(GATE_MB, (n + 9) / 10);
             for (int ep = 0; ep < EPOCHS; ep++) {
                 std::shuffle(ord.begin(), ord.end(), gshuf);
-                for (long b0 = 0; b0 < n; b0 += GATE_MB) {
-                    const long b1 = std::min(n, b0 + GATE_MB);
+                for (long b0 = 0; b0 < n; b0 += MB) {
+                    const long b1 = std::min(n, b0 + MB);
                     auto ix = torch::tensor(std::vector<long>(ord.begin() + b0, ord.begin() + b1), torch::kLong).to(dev);
                     auto lg = net->logits_split(GP, GSP.index_select(0, ix), GSC.index_select(0, ix))
                                   .narrow(1, head_offset(GP, GH), 2);
@@ -2206,7 +2226,8 @@ int main(int argc, char** argv) {
                     auto log_ratio = new_lp - GOLP.index_select(0, ix);
                     auto ratio = torch::exp(log_ratio);
                     auto A = GADV.index_select(0, ix);
-                    auto surr = torch::min(ratio * A, torch::clamp(ratio, 1 - CLIP_EPS, 1 + CLIP_EPS) * A).mean();
+                    auto Wb = GWT.index_select(0, ix);
+                    auto surr = (torch::min(ratio * A, torch::clamp(ratio, 1 - CLIP_EPS, 1 + CLIP_EPS) * A) * Wb).sum() / Wb.sum();
                     auto H = -(lsm.exp() * lsm).sum(1).mean();
                     auto loss = -surr - coef * H;
                     gopt[gk]->zero_grad();
@@ -2219,10 +2240,12 @@ int main(int argc, char** argv) {
             }
             torch::NoGradGuard ng;
             auto pl = torch::softmax(net->logits_split(GP, GSP, GSC).narrow(1, head_offset(GP, GH), 2), 1);
-            std::cout << std::defaultfloat << std::setprecision(4) << "  " << GATES[gk].name << ": update " << gsteps << " steps x " << GATE_MB << ": surrogate " << gsurr / std::max(1L, gsteps)
+            std::cout << std::defaultfloat << std::setprecision(4) << "  " << GATES[gk].name << ": update " << gsteps << " steps x " << MB << ": surrogate " << gsurr / std::max(1L, gsteps)
                       << "  entropy " << gent / std::max(1L, gsteps) << "  kl " << gkl / std::max(1L, gsteps)
                       << "  P(" << (gk ? "self-destruct" : "place") << ") now " << pl.select(1, 1).mean().item<double>() << " (in the batch: "
-                      << std::count(ch.begin(), ch.end(), 1L) << "/" << n << ")" << std::endl;
+                      << std::count(ch.begin(), ch.end(), 1L) << "/" << n << ")";
+            if (gk == 1) std::cout << "  spike " << n_spike << " / launcher " << n_launch << " decisions" << (BAL ? ", choices balanced" : "");
+            std::cout << std::endl;
         }
         const auto t_upd = std::chrono::steady_clock::now();
         const double s_roll = std::chrono::duration<double>(t_roll - t_start).count();
