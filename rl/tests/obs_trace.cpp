@@ -6,6 +6,7 @@
 #include <map>
 #include <sstream>
 #include "../sim/florent_game.hpp"
+#include "../sim/florent_heads.hpp"
 using namespace florent_rl;
 int main(int argc, char** argv) {
     if (argc < 4) { std::cerr << "usage: obs_trace GAME MAP ID\n"; return 2; }
@@ -39,6 +40,25 @@ int main(int argc, char** argv) {
                 std::cout << " econ " << s[fe::S_ECON] << "/" << s[fe::S_ECON + 1] << "/" << s[fe::S_ECON + 2] << " ti " << m.game.teams[e.team].ti << " price conv/harv/spike " << s[fe::ACTOR_COSTS] << "/" << s[fe::ACTOR_COSTS + 2] << "/" << s[fe::ACTOR_COSTS + 7] << " act";
                 for (auto& cd : acts[m.game.round][e.id]) std::cout << " " << int(cd.kind) << ":" << cd.a << "," << cd.b << "," << cd.c;
                 std::cout << "\n";
+                if (std::getenv("PROBE")) {   // the 4 adjacent tiles: route state, plan, conveyor legality
+                    const float* sp = o.data();
+                    const int P2 = fe::PATCH * fe::PATCH, c0 = fe::HALF * fe::PATCH + fe::HALF;
+                    int8_t plan4[4]; plan4_from_obs(o.data(), plan4);
+                    int broken = 0; for (int i = 0; i < P2; i++) broken += sp[fe::C_ROUTE * P2 + i] == 3;
+                    std::cout << "    broken route cells in patch " << broken;
+                    for (int i = 0; i < 4; i++) {
+                        const int d = CARD4[i], x = e.x + fe::DX[d], y = e.y + fe::DY[d];
+                        const int cell = c0 + fe::DY[d] * fe::PATCH + fe::DX[d];
+                        int legal = 0, endok = 0, can = 0;
+                        for (int dd = 1; dd <= 8; dd++) {
+                            const bool cb = m.game.inb(x, y) && m.game.can_build(u, fe::CONVEYOR, x, y, dd) == fe::OK;
+                            const bool eo = m.game.inb(x, y) && conveyor_end_ok(m.game, u, x, y, dd);
+                            can += cb; endok += cb && eo; legal += cb && eo && (plan4[i] == 0 || plan4[i] == dd);
+                        }
+                        std::cout << "  " << "NESW"[i] << ":route " << sp[fe::C_ROUTE * P2 + cell] << " plan " << int(plan4[i]) << " can " << can << " end_ok " << endok << " legal " << legal;
+                    }
+                    std::cout << "\n";
+                }
             }
             for (auto& cd : acts[m.game.round][e.id]) m.act(u, cd);
         }
