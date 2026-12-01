@@ -11,7 +11,7 @@ import math
 (HC_SPAWN, HC_CONVERT, HB_MODE, HB_MOVE, HB_BTYPE, HB_BTILE, HB_BDIR, HB_ATTACK, HB_HEAL,
  HB_DESTROY, HG_MODE, HG_FIRE, HG_ROTATE, HS_MODE, HS_FIRE, HL_MODE, HL_BOT, HL_DEST) = range(18)
 HB_MSG = 18                       # builder intention: one head, 10 options (msg = 1 << choice)
-DESTRUCT_PERIOD = 3               # turret self-destruct decisions (as C++ destruct_turn)
+DESTRUCT_PERIOD = 5               # turret self-destruct decisions (as C++ destruct_turn)
 MSG_BITS, MSG_PERIOD = 10, 5
 HEAD_SIZE = [13, 5, 6, 4, 9, 4, 8, 4, 4, 4, 3, 5, 8, 2, 5, 2, 8, 120, MSG_BITS]
 P_CORE, P_BUILDER, P_GUNNER, P_SENTINEL, P_LAUNCHER = range(5)
