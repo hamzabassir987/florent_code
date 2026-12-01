@@ -17,9 +17,9 @@ import heads as HEADS  # noqa: E402
 from fcode import Team  # noqa: E402
 
 NAME = {1: "move", 2: "spawn", 3: "convert", 4: "build", 5: "attack", 6: "heal",
-        7: "destroy", 8: "fire", 9: "rotate", 10: "launch"}
+        7: "destroy", 8: "fire", 9: "rotate", 10: "launch", 11: "self_destruct"}
 ARITY = {"move": 1, "spawn": 2, "convert": 1, "build": 4, "attack": 2, "heal": 2,
-         "destroy": 2, "fire": 2, "rotate": 1, "launch": 4}
+         "destroy": 2, "fire": 2, "rotate": 1, "launch": 4, "self_destruct": 0}
 CUT_CONDITIONS = ("titanium_collected", "harvesters", "titanium_stored", "coinflip")
 
 

@@ -41,7 +41,7 @@ inline const char* HEAD_NAMES[NUM_HEAD_IDS] = {
     "gunner_mode", "gunner_fire", "gunner_rotate",
     "sentinel_mode", "sentinel_fire",
     "launcher_mode", "launcher_bot", "launcher_dest",
-    "builder_msg", "builder_dstep"};
+    "builder_msg"};
 
 struct Knobs {
     float head_entropy[NUM_HEAD_IDS];

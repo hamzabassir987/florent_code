@@ -364,6 +364,24 @@ class Player:
             print("ERR", t, repr(e), file=sys.stderr)
             traceback.print_exc(file=sys.stderr)
 
+    def _turret_sd(self):
+        """The student was distilled with the turret self-destruct decision (student.json)."""
+        return bool(getattr(self.student, "turret_destruct", False))
+
+    def _destruct(self, api, enc):
+        """Turret self-destruct decision (as decide_destruct in C++): the turret network
+        (gunner policy) on this unit's observation. True if it self-destructed."""
+        spatial, scalars = enc
+        scalars = list(scalars)
+        if getattr(self.student, "nsc", 0) > CLOCK_SCALAR:   # window clock, as the builders
+            r = scalars[ROUND_SCALAR]
+            wr = 0 if r < WINDOW_HOLD else min(WINDOW, r - WINDOW_HOLD)
+            scalars[ROUND_SCALAR], scalars[CLOCK_SCALAR] = wr, WINDOW - wr
+        acts, _ = HEADS.decide_destruct(self.student.logits(HEADS.P_GUNNER, spatial + scalars))
+        for a in acts:
+            HEADS.apply(api, a)
+        return bool(acts)
+
     def learned_turn(self, ct):
         """One turn of the int4 student (same heads and masks as training).
         Returns False to hand this turn to the heuristic (CPU too short)."""
@@ -371,16 +389,21 @@ class Player:
         typ = api.Tinv[ct.get_entity_type()]
         if typ in (HEADS.SPIKE, HEADS.SENTINEL):     # scripted turrets, as in training
             first = ct.get_id() not in self.actor_encoder.memories   # its first turn: fires once (clears mines)
-            self.actor_encoder.observe(ct)           # its memory + the team report bus
+            memory, ad = self.actor_encoder.observe(ct)   # its memory + the team report bus
             act = HEADS.spike_action(api, first)
             if act:
                 HEADS.apply(api, act)
+            elif typ == HEADS.SPIKE and self._turret_sd() and HEADS.destruct_turn(api, first):
+                self._destruct(api, memory.encode(ad))   # nothing near: the turret network decides
             return True
         p = HEADS.POLICY_OF_TYPE.get(typ)
         if p is None:
             return True
         t0 = ct.get_cpu_time_elapsed() if PROF is not None else 0
         spatial, scalars = self.actor_encoder.encode(ct)   # memory updates every turn
+        if typ == HEADS.LAUNCHER and self._turret_sd() and HEADS.destruct_turn(api):
+            if self._destruct(api, (spatial, scalars)):  # the launcher's self-destruct turn
+                return True
         t1 = ct.get_cpu_time_elapsed() if PROF is not None else 0
         api.plan4 = HEADS.plan4_from_obs(spatial)   # conveyor planner mask (path channel)
         mem = self.actor_encoder.memories[ct.get_id()]
@@ -414,12 +437,9 @@ class Player:
             # a local float teacher uses its separate gate network (P_SENTINEL)
             lg = self.student.logits(p, raw)
             nb = sum(HEADS.HEAD_SIZE[h] for h in HEADS.POLICY_HEADS[HEADS.P_BUILDER])
-            nb_ds = nb - HEADS.HEAD_SIZE[HEADS.HB_DSTEP]   # a student from before the destroy-first head
-            nb_old = nb_ds - HEADS.MSG_BITS           # a student from before the intention head
+            nb_old = nb - HEADS.MSG_BITS              # a student from before the intention head
             if len(lg) >= nb + 2:
                 gl = lg[nb:nb + 2]
-            elif len(lg) == nb_ds + 2:
-                gl = lg[nb_ds:nb_ds + 2]
             elif len(lg) == nb_old + 2:
                 gl = lg[nb_old:nb_old + 2]
             elif not isinstance(self.student, StudentPolicy):

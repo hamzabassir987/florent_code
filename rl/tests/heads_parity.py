@@ -72,6 +72,12 @@ class EngineCt:
     def get_map_width(self):
         return self.L.fe_width(self.g)
 
+    def get_current_round(self):
+        return self.L.fe_round(self.g)
+
+    def get_id(self):
+        return self.e[0]
+
     def get_map_height(self):
         return self.L.fe_height(self.g)
 
@@ -90,7 +96,7 @@ class EngineCt:
     def can_move(self, d): return self.L.fe_can_move(self.g, self.a, self._dir(d)) == 0
     def can_heal(self, p): return self.L.fe_can_heal(self.g, self.a, p.x, p.y) == 0
     def can_destroy(self, p): return self.L.fe_can_destroy(self.g, self.a, p.x, p.y) == 0
-    def destroy(self, p): return self.L.fe_destroy(self.g, self.a, p.x, p.y)   # decide's HB_DSTEP acts right away
+    def destroy(self, p): return self.L.fe_destroy(self.g, self.a, p.x, p.y)
     def can_rotate(self, d): return self.L.fe_can_rotate(self.g, self.a, self._dir(d)) == 0
 
     def can_fire(self, p):
@@ -213,18 +219,41 @@ def main():
                     spikes_seen.add(eid)
                     c_fire = L.rl_spike(g, a, xy, int(first))
                     p_act = H.spike_action(api, first)
-                    want = (xy[0], xy[1]) if c_fire else None
-                    got = (p_act[1], p_act[2]) if p_act else None
+                    want = None if not c_fire else ("self_destruct",) if c_fire == 11 else (xy[0], xy[1])
+                    got = None if not p_act else ("self_destruct",) if p_act[0] == "self_destruct" else (p_act[1], p_act[2])
                     stats["spikes"] += 1
                     if want != got:
                         stats["mismatch"] += 1
                         print("SPIKE mismatch", r, a, want, got)
                     if c_fire:
                         L.rl_apply(g, a, 8, xy[0], xy[1], 0, 0)
+                    elif typ == H.SPIKE:
+                        c_sd = L.rl_destruct_turn(g, a, int(first)) == 1
+                        if c_sd != H.destruct_turn(api, first):
+                            stats["mismatch"] += 1
+                            print("DESTRUCT_TURN mismatch (spike)", r, a)
+                        if c_sd:
+                            stats["destruct_turns"] = stats.get("destruct_turns", 0) + 1
+                            if rng.random() < 0.3:      # a random decision: self-destruct
+                                stats["self_destructs"] = stats.get("self_destructs", 0) + 1
+                                L.rl_apply(g, a, 11, 0, 0, 0, 0)
                     continue
                 p = L.rl_policy_of_type(typ)
                 if p < 0:
                     continue
+                if typ == H.LAUNCHER:                # the launcher's self-destruct turn (both sides agree)
+                    c_sd = L.rl_destruct_turn(g, a, 0) == 1
+                    if c_sd != H.destruct_turn(api):
+                        stats["mismatch"] += 1
+                        print("DESTRUCT_TURN mismatch (launcher)", r, a)
+                    if c_sd:
+                        stats["destruct_turns"] = stats.get("destruct_turns", 0) + 1
+                        gl = [rng.uniform(-3, 3) for _ in range(L.rl_policy_logits(H.P_GUNNER))]
+                        pa, _ = H.decide_destruct(gl)
+                        if pa and rng.random() < 0.3:
+                            stats["self_destructs"] = stats.get("self_destructs", 0) + 1
+                            L.rl_apply(g, a, 11, 0, 0, 0, 0)
+                            continue
                 # conveyor planner mask: half the builder turns get a random plan
                 # (each adjacent tile: no plan, or a random direction)
                 plan4 = None

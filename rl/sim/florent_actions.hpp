@@ -8,7 +8,7 @@ namespace florent_rl {
 enum class UnitPolicy : uint8_t { Core, Builder, Gunner, Sentinel, Launcher, Spike, None };
 enum class ActionKind : uint8_t {
     Wait, Move, Spawn, Convert, Build, Attack, Heal, Destroy,
-    Fire, Rotate, Launch
+    Fire, Rotate, Launch, SelfDestruct
 };
 struct Candidate { ActionKind kind; int a=0,b=0,c=0,d=0; };
 

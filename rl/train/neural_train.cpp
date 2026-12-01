@@ -262,6 +262,7 @@ struct Slot {
     long store_skipped = 0;                               // fused rollout: recorded decisions dropped (store full)
     const float* lg = nullptr;                            // its logits row after the forward
     bool recorded = false;                                // the last decision was recorded
+    bool sd = false; int sd_then = -1;               // turret self-destruct forward (P_GUNNER) first; then this policy (-1: none)
     bool gate = false; Candidate gate_build;              // the waiting builder asks the sentinel gate first
     bool msg_only = false;                                // the waiting builder only chooses its intention (no other choice)
     // play setup
@@ -491,8 +492,18 @@ static void advance(Slot& s, const Setup& S, int stretch, bool restart, bool tra
                 const bool first = !m.memories.count(a);   // its first turn (no memory yet): fires once
                 m.observe(a);                          // its memory + the team report bus, as every unit
                 Candidate c;
-                if (spike_action(m.game, a, c, first) && m.act(a, c) == fe::OK && s.log) s.log->push_back({m.game.round, m.game.ents[a].id, c});
+                const bool fired = spike_action(m.game, a, c, first);
+                if (fired && m.act(a, c) == fe::OK && s.log) s.log->push_back({m.game.round, m.game.ents[a].id, c});
                 CPA(s, CP_SCRIPTED, ts0);
+                if (!fired && type == fe::SPIKE && destruct_turn(m.game, a, first)) {
+                    // nothing near: the turret network decides whether it self-destructs
+                    s.oob += m.encode_compact(a, s.in_sp, s.in_sc);
+                    if (s.pk) s.pk_n = pack_actor_row(s.in_sp, fe::ACTOR_SPATIAL, s.pk);
+                    s.msg_only = false; s.gate = false;
+                    s.sd = true; s.sd_then = -1;
+                    s.need = true; s.ent = a; s.policy = P_GUNNER; s.net = s.net_of[m.game.ents[a].team];
+                    return;
+                }
                 s.pos++; continue;
             }
             const int p = policy_of_type(type);
@@ -521,7 +532,8 @@ static void advance(Slot& s, const Setup& S, int stretch, bool restart, bool tra
             CPA(s, CP_CHOICE, t3);
             // only wait: no forward, unless it is the builder's intention turn
             s.msg_only = false;
-            if (!choice) {
+            const bool sd = p == P_LAUNCHER && destruct_turn(m.game, a, false);   // a launcher's self-destruct turn
+            if (!choice && !sd) {
                 if (!needs_forward(m.game, a, false)) { s.pos++; continue; }
                 s.msg_only = true;
             }
@@ -537,6 +549,8 @@ static void advance(Slot& s, const Setup& S, int stretch, bool restart, bool tra
             s.gate = !s.msg_only && p == P_BUILDER && sentinel_gate(m.game, a, s.plan4, s.own_launchers, &s.tg, s.gate_build);
             CPA(s, CP_GATE, t5);
             if (s.gate) s.policy = P_SENTINEL;
+            s.sd = sd; s.sd_then = choice ? p : -1;
+            if (sd) s.policy = P_GUNNER;
             return;
         }
         CPT(te0);
@@ -619,7 +633,8 @@ static void play_decision(Slot& s, const Setup& S, bool train) {
     CPT(td0);
     // decide_turn: the builder's intention too on its intention turns (recorded with
     // this decision; a sentinel placed by the gate skips it)
-    Decision d = gate ? decide_gate(s.lg + head_offset(P_SENTINEL, HS_MODE), chooser, s.gate_build)
+    Decision d = s.sd ? decide_destruct(s.lg, chooser)
+               : gate ? decide_gate(s.lg + head_offset(P_SENTINEL, HS_MODE), chooser, s.gate_build)
                       : decide_turn(m.game, a, s.lg, chooser, s.plan4, s.own_launchers, &s.tg, &m.memories.at(a), s.msg_only);
     CPA(s, CP_DECIDE, td0); CPT(ta0);
     for (auto& c : d.actions) {
@@ -652,6 +667,12 @@ static void play_decision(Slot& s, const Setup& S, bool train) {
         s.recorded = s.pk == nullptr;                // else: copied to the store by the GPU thread (drain_records)
     }
     CPA(s, CP_RECORD, tr0);
+    if (s.sd) {                                      // turret self-destruct decision
+        s.sd = false;
+        if (d.actions.empty() && s.sd_then >= 0) { s.policy = s.sd_then; return; }   // kept: its own network next, same input
+        s.need = false; s.pos++;
+        return;
+    }
     if (gate && d.actions.empty()) {                 // gate said no: the builder network decides, same input
         s.gate = false; s.policy = P_BUILDER;
         return;                                      // still waiting (need stays true)

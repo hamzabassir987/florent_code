@@ -433,7 +433,8 @@ int Game::destroy(int a, int x, int y) {
 
 int Game::self_destruct(int a) {
     if (a < 0 || !ents[a].alive) return E_DEAD;
-    if (ents[a].type != BUILDER) return E_WRONG_TYPE;
+    // official: any unit but the core (builder bots and turrets; checked in fcode: a spike can)
+    if (!is_unit(ents[a].type) || ents[a].type == CORE) return E_WRONG_TYPE;
     kill(a);
     return OK;
 }

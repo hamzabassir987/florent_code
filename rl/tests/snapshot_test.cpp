@@ -43,13 +43,23 @@ static void play_round(Match& m) {
         const int type = m.game.ents[a].type;
         if (type == fe::SPIKE || type == fe::SENTINEL) {
             const bool first = !m.memories.count(a); m.observe(a); Candidate c;
-            if (spike_action(m.game, a, c, first)) m.act(a, c);
+            const bool fired = spike_action(m.game, a, c, first);
+            if (fired) m.act(a, c);
+            else if (type == fe::SPIKE && destruct_turn(m.game, a, first)) {
+                std::vector<float> o; m.encode_only(a, o);
+                for (auto& c2 : decide_destruct(logits(P_GUNNER, o).data(), greedy).actions) m.act(a, c2);
+            }
             continue;
         }
         const int p = policy_of_type(type);
         if (p < 0) continue;
         m.observe(a);
         std::vector<float> obs; m.encode_only(a, obs);
+        if (p == P_LAUNCHER && destruct_turn(m.game, a, false)) {
+            const auto da = decide_destruct(logits(P_GUNNER, obs).data(), greedy).actions;
+            for (auto& c2 : da) m.act(a, c2);
+            if (!da.empty()) continue;
+        }
         int8_t plan4[4]; plan4_from_obs(obs.data(), plan4);
         const int own_l = m.memories.at(a).own_count(fe::LAUNCHER);
         Targets tg; targets_from_memory(m.memories.at(a), tg);

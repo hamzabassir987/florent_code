@@ -11,13 +11,13 @@ import math
 (HC_SPAWN, HC_CONVERT, HB_MODE, HB_MOVE, HB_BTYPE, HB_BTILE, HB_BDIR, HB_ATTACK, HB_HEAL,
  HB_DESTROY, HG_MODE, HG_FIRE, HG_ROTATE, HS_MODE, HS_FIRE, HL_MODE, HL_BOT, HL_DEST) = range(18)
 HB_MSG = 18                       # builder intention: one head, 10 options (msg = 1 << choice)
-HB_DSTEP = 19                     # destroy first: none or a N / E / S / W tile, then the other heads (as C++)
+DESTRUCT_PERIOD = 3               # turret self-destruct decisions (as C++ destruct_turn)
 MSG_BITS, MSG_PERIOD = 10, 5
-HEAD_SIZE = [13, 5, 6, 4, 9, 4, 8, 4, 4, 4, 3, 5, 8, 2, 5, 2, 8, 120, MSG_BITS, 5]
+HEAD_SIZE = [13, 5, 6, 4, 9, 4, 8, 4, 4, 4, 3, 5, 8, 2, 5, 2, 8, 120, MSG_BITS]
 P_CORE, P_BUILDER, P_GUNNER, P_SENTINEL, P_LAUNCHER = range(5)
 POLICY_HEADS = [
     [HC_SPAWN, HC_CONVERT],
-    [HB_MODE, HB_MOVE, HB_BTYPE, HB_BTILE, HB_BDIR, HB_ATTACK, HB_HEAL, HB_DESTROY, HB_MSG, HB_DSTEP],
+    [HB_MODE, HB_MOVE, HB_BTYPE, HB_BTILE, HB_BDIR, HB_ATTACK, HB_HEAL, HB_DESTROY, HB_MSG],
     [HG_MODE, HG_FIRE, HG_ROTATE],
     [HS_MODE, HS_FIRE],
     [HL_MODE, HL_BOT, HL_DEST],
@@ -66,7 +66,6 @@ class Api:
         self.Tinv = {v: k for k, v in self.T.items()}
 
         self.cache = {}
-        self.destroyed = set()     # tiles destroyed by decide's HB_DSTEP (already done: apply skips them)
         # Conveyor planner mask (docs/rl-layout.md): planned conveyor direction
         # (Dir code, 0 none) of the 4 adjacent tiles N E S W, from the actor
         # observation's path channel (encoder C_PATH). None: no restriction.
@@ -159,7 +158,7 @@ def _builder_opts(api):
             hb = _safe(lambda: ct.get_tile_building_id(q))
             no_heal = not (hb is not None and ct.get_team(hb) == ct.get_team() and api.Tinv[ct.get_entity_type(hb)] == SPIKE)
         heal.append(int(inb and not no_heal and api.call("can_heal", q)))
-        destroy.append(int(inb and _destroyable(api, x, y) and api.call("can_destroy", q)))
+        destroy.append(0)                        # builders never destroy (turrets self-destruct: decide_destruct)
         if not inb:
             continue
         for t, typ in enumerate(BUILD_ORDER):
@@ -537,7 +536,7 @@ def spike_action(api, first_turn=False):
     enemy (builder or building) is on a neighbour (the shot hits every enemy
     around, hidden mines included). Sentinel: fire only at a visible enemy core
     tile on its line. On its first turn a spike fires once anyway.
-    Returns ('fire', x, y) or None."""
+    Returns ('fire', x, y) or None (then maybe a destruct_turn)."""
     ct = api.ct
     if _type(api) == SENTINEL:
         fire, fxy, _ = line_opts(api, SENTINEL)
@@ -574,6 +573,42 @@ def spike_action(api, first_turn=False):
             if enemy and api.call("can_fire", q):
                 return ("fire", x, y)
     return None
+
+
+def destruct_turn(api, first_turn=False):
+    """A launcher, or a spike with no visible enemy within 2 tiles (not on its first
+    turn), every DESTRUCT_PERIOD rounds: the turret network decides whether it
+    self-destructs (as destruct_turn in C++)."""
+    ct = api.ct
+    t = _type(api)
+    if t not in (SPIKE, LAUNCHER) or (ct.get_current_round() + ct.get_id()) % DESTRUCT_PERIOD:
+        return False
+    if t == LAUNCHER:
+        return True
+    if first_turn:
+        return False
+    p, me = ct.get_position(), ct.get_team()
+    for dy in range(-2, 3):
+        for dx in range(-2, 3):
+            x, y = p.x + dx, p.y + dy
+            if (not dx and not dy) or not api.inb(x, y):
+                continue
+            q = api.P(x, y)
+            u = _safe(lambda: ct.get_tile_builder_bot_id(q))
+            b = _safe(lambda: ct.get_tile_building_id(q))
+            if (u is not None and ct.get_team(u) != me) or (b is not None and ct.get_team(b) != me):
+                return False
+    return True
+
+
+def decide_destruct(gunner_logits, choose=None):
+    """The turret network's head HG_MODE with only {0 keep, 1 self-destruct} legal
+    (as decide_destruct in C++). Returns (actions, records)."""
+    choose = choose or (lambda head, l, m: argmax_choice(l, m))
+    off = head_offset(P_GUNNER, HG_MODE)
+    mask = [1, 1, 0]
+    c, lp = choose(HG_MODE, list(gunner_logits[off:off + HEAD_SIZE[HG_MODE]]), mask)
+    return ([("self_destruct",)] if c == 1 else []), [(HG_MODE, mask, c, lp)]
 
 
 # ---- masked softmax -------------------------------------------------------------
@@ -628,23 +663,6 @@ def decide(api, logits, choose=None):
                 c = x if pit[0] == "x" else y
                 if (c == pit[1] - 1 or c == pit[1] + pit[2]) and build[lt][i][0]:
                     return [("build", LAUNCHER, x, y, C)], []
-        # destroy first (HB_DSTEP, as in C++): free and no cooldown; done right away, then
-        # the other heads decide on the masks without that building
-        if any(destroy) and head_offset(P_BUILDER, HB_DSTEP) + HEAD_SIZE[HB_DSTEP] <= len(logits):   # older students: no such head
-            k = run(HB_DSTEP, [1] + list(destroy))
-            if k > 0:
-                x, y = tiles[k - 1]
-                ct = api.ct
-                b = _safe(lambda: ct.get_tile_building_id(api.P(x, y)))
-                was_launcher = b is not None and api.Tinv[ct.get_entity_type(b)] == LAUNCHER
-                ct.destroy(api.P(x, y))
-                api.destroyed.add((x, y))
-                actions.append(("destroy", x, y))
-                api.cache.clear()
-                if was_launcher and api.own_launchers is not None:
-                    api.own_launchers -= 1
-                move, attack, heal, destroy, build, tiles = builder_opts(api)
-        destroy = [0, 0, 0, 0]                        # destroy is HB_DSTEP's (the mode's option stays masked)
         # sentinels are the gate's decision (decide_gate), never the builder heads' (as in C++)
         st = BUILD_ORDER.index(SENTINEL)
         build = [[list(r) for r in tt] for tt in build]
@@ -703,11 +721,11 @@ def apply(api, action):
     if k == "heal":
         return ct.heal(P(action[1], action[2]))
     if k == "destroy":
-        if (action[1], action[2]) in api.destroyed:   # done by decide (HB_DSTEP)
-            return True
         return ct.destroy(P(action[1], action[2]))
     if k == "rotate":
         return ct.rotate(D[action[1]])
+    if k == "self_destruct":
+        return ct.self_destruct()
     if k == "launch":
         return ct.launch(P(action[1], action[2]), P(action[3], action[4]))
     raise ValueError(k)

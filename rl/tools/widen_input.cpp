@@ -3,9 +3,8 @@
 // each actor's 1x1 stem gets the old weights for the old channels and ZERO
 // weights for the new ones, so the converted net decides exactly as before
 // until training uses the new inputs. ch_scale (a fixed buffer) is the new
-// default. A policy output layer with heads appended (HB_DSTEP) gets its old
-// rows and zero new ones (destroy-first starts on "none"). Any other shape
-// difference is an error.
+// default. A policy output layer with heads appended gets its old rows and zero
+// new ones. Any other shape difference is an error.
 //
 //   widen_input OLD.pt NEW.pt
 #include <iostream>
@@ -41,16 +40,12 @@ static void load_rec(torch::nn::Module& m, torch::serialize::InputArchive& a, co
             changed++;
             continue;
         }
-        // a policy output layer with new heads appended (HB_DSTEP): old rows copied,
-        // the new rows' weights zero; bias zero except the destroy-first head's
-        // "none" option (+2: it starts rarely destroying)
+        // a policy output layer with new heads appended: old rows copied, new rows zero
         if (old.dim() == t.dim() && t.size(0) > old.size(0) && (t.dim() == 1 || t.size(1) == old.size(1))
             && path.size() >= 4 && path.compare(path.size() - 4, 4, "out.") == 0) {
             t.zero_();
             t.narrow(0, 0, old.size(0)).copy_(old);
             const int64_t k = t.size(0) - old.size(0);
-            if (t.dim() == 1 && t.size(0) == policy_logit_count(P_BUILDER) && k == HEAD_SIZE[HB_DSTEP])
-                t[head_offset(P_BUILDER, HB_DSTEP)] = 2.f;
             std::cout << "  " << path << kv.key() << ": " << old.sizes() << " -> " << t.sizes() << " (" << k << " new output rows)\n";
             changed++;
             continue;

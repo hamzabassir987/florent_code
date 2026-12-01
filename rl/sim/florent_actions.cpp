@@ -74,6 +74,7 @@ bool legal_candidate(const Game& g,int a,const Candidate& c) {
     case ActionKind::Fire:return g.can_fire(a,c.a,c.b)==OK;
     case ActionKind::Rotate:return g.can_rotate(a,c.a)==OK;
     case ActionKind::Launch:return g.can_launch(a,c.a,c.b,c.c,c.d)==OK;
+    case ActionKind::SelfDestruct:return a>=0&&a<int(g.ents.size())&&g.ents[a].alive&&g.ents[a].type!=CORE;
     }
     return false;
 }
@@ -90,6 +91,7 @@ int apply_candidate(Game& g,int a,const Candidate& c) {
     case ActionKind::Fire:return g.fire(a,c.a,c.b);
     case ActionKind::Rotate:return g.rotate(a,c.a);
     case ActionKind::Launch:return g.launch(a,c.a,c.b,c.c,c.d);
+    case ActionKind::SelfDestruct:return g.self_destruct(a);
     }
     return E_BAD_ARG;
 }

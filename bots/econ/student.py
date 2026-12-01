@@ -198,6 +198,7 @@ class StudentPolicy:
         # extra encoder channels (appended last) are dropped in logits()
         self.actor_ch = AC = data.get("actor_ch", 61)
         self.nsc = NS = data.get("scalars", LEGACY_SCALARS)
+        self.turret_destruct = bool(data.get("turret_destruct", 0))   # spikes / launchers self-destruct decisions
         for pd in data["policies"]:
             p = pd["policy"]
             P = {"shifts": pd["shifts"], "n": pd["nlogits"]}

@@ -55,9 +55,11 @@ int rl_decide_msg(const float* logits) {
     decide_msg(logits, ch, msg);
     return msg;
 }
+int rl_destruct_turn(fe::Game* g, int a, int first) { return destruct_turn(*g, a, first != 0) ? 1 : 0; }
 int rl_msg_turn(int round, int id) { return msg_turn(round, id) ? 1 : 0; }
 int rl_conveyor_end_ok(fe::Game* g, int a, int x, int y, int d) { return conveyor_end_ok(*g, a, x, y, d) ? 1 : 0; }
-int rl_spike(fe::Game* g, int a, int* xy, int first) { Candidate c; if (!spike_action(*g, a, c, first != 0)) return 0; xy[0] = c.a; xy[1] = c.b; return 1; }
+// 0: nothing, 8: fire at xy, 11: self-destruct
+int rl_spike(fe::Game* g, int a, int* xy, int first) { Candidate c; if (!spike_action(*g, a, c, first != 0)) return 0; xy[0] = c.a; xy[1] = c.b; return int(c.kind); }
 int rl_apply(fe::Game* g, int a, int kind, int p, int q, int r, int s) { Candidate c{ActionKind(kind), p, q, r, s}; return apply_candidate(*g, a, c); }
 }
 

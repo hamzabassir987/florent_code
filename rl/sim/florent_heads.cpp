@@ -15,7 +15,7 @@ static bool directional(int t) { return t == CONVEYOR || t == SPLITTER || t == G
 
 static const std::vector<int> HEADS[NUM_POLICIES] = {
     {HC_SPAWN, HC_CONVERT},
-    {HB_MODE, HB_MOVE, HB_BTYPE, HB_BTILE, HB_BDIR, HB_ATTACK, HB_HEAL, HB_DESTROY, HB_MSG, HB_DSTEP},
+    {HB_MODE, HB_MOVE, HB_BTYPE, HB_BTILE, HB_BDIR, HB_ATTACK, HB_HEAL, HB_DESTROY, HB_MSG},
     {HG_MODE, HG_FIRE, HG_ROTATE},
     {HS_MODE, HS_FIRE},
     {HL_MODE, HL_BOT, HL_DEST},
@@ -185,7 +185,8 @@ static void builder_opts(const Game& g, int a, BuilderOpts& o, const int8_t* pla
         const int hb = in ? g.tile_building(a, o.tx[i], o.ty[i]) : -1;
         const bool own_spike = hb >= 0 && g.ents[hb].type == SPIKE && g.ents[hb].team == e.team;
         o.heal[i] = in && (!spiked || own_spike) && g.can_heal(a, o.tx[i], o.ty[i]) == OK;
-        o.destroy[i] = in && destroyable(g, a, o.tx[i], o.ty[i], tg) && g.can_destroy(a, o.tx[i], o.ty[i]) == OK;
+        o.destroy[i] = 0;   // builders never destroy (turrets self-destruct instead: decide_destruct)
+        (void)destroyable;
         for (int t = 0; t < 9; t++) {
             int type = BUILD_ORDER[t];
             if (!in) continue;
@@ -416,6 +417,31 @@ bool spike_action(const Game& g, int a, Candidate& out, bool first_turn) {
     return false;
 }
 
+bool destruct_turn(const Game& g, int a, bool first_turn) {
+    const Entity& e = g.ents[a];
+    if (e.type != SPIKE && e.type != LAUNCHER) return false;
+    if ((g.round + e.id) % DESTRUCT_PERIOD != 0) return false;
+    if (e.type == LAUNCHER) return true;
+    if (first_turn) return false;
+    for (int dy = -2; dy <= 2; dy++)
+        for (int dx = -2; dx <= 2; dx++) {
+            const int x = e.x + dx, y = e.y + dy;
+            if ((!dx && !dy) || !g.inb(x, y)) continue;
+            const int u = g.bot[g.idx(x, y)], b = g.tile_building(a, x, y);
+            if ((u >= 0 && g.ents[u].team != e.team) || (b >= 0 && g.ents[b].team != e.team)) return false;
+        }
+    return true;
+}
+
+Decision decide_destruct(const float* gunner_logits, const Chooser& choose) {
+    Decision d;
+    HeadRecord r; r.head = HG_MODE; r.mask = {1, 1, 0};
+    r.choice = choose(HG_MODE, gunner_logits + head_offset(P_GUNNER, HG_MODE), r.mask, r.logp);
+    d.records.push_back(r);
+    if (r.choice == 1) d.actions.push_back({ActionKind::SelfDestruct});
+    return d;
+}
+
 // ---- masked softmax --------------------------------------------------------
 float masked_logp(const float* l, const std::vector<uint8_t>& m, int c) {
     float mx = -std::numeric_limits<float>::infinity();
@@ -465,23 +491,6 @@ Decision decide(const Game& g, int a, const float* logits, const Chooser& choose
                 }
             }
         }
-        // destroy first (HB_DSTEP): free and no cooldown, so the builder still moves or
-        // acts this turn; the other heads then decide on the masks without that building
-        if (any(o.destroy, 4)) {
-            uint8_t dm[5] = {1, o.destroy[0], o.destroy[1], o.destroy[2], o.destroy[3]};
-            const int k = run(HB_DSTEP, vec(dm, 5));
-            if (k > 0) {
-                const int x = o.tx[k - 1], y = o.ty[k - 1];
-                const int b = g.tile_building(a, x, y);
-                const int ol = own_launchers >= 0 && b >= 0 && g.ents[b].type == LAUNCHER ? own_launchers - 1 : own_launchers;
-                d.actions.push_back({ActionKind::Destroy, x, y});
-                Game g2 = g;
-                g2.destroy(a, x, y);
-                o = BuilderOpts();
-                builder_opts(g2, a, o, plan4, ol, tg);
-            }
-        }
-        for (int i = 0; i < 4; i++) o.destroy[i] = 0;    // destroy is HB_DSTEP's (the mode's option stays masked)
         // sentinels are the gate's decision (decide_gate), never the builder heads'
         for (int i = 0; i < 4; i++) for (int dd = 0; dd < 8; dd++) o.build[4][i][dd] = 0;
         uint8_t bt[9] = {0};

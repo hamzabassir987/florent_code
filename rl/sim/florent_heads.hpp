@@ -39,12 +39,10 @@ enum HeadId : int {
     HL_BOT,            // 8: neighbours, row-major over dy, dx in [-1, 1]
     HL_DEST,           // 120: row-major over dy, dx in [-5, 5], centre excluded
     HB_MSG,            // 10: the builder's intention, one of MSG_BITS, chosen every MSG_PERIOD rounds
-    HB_DSTEP,          // 5: destroy first (free, no cooldown): none, or the N / E / S / W tile; then the
-                       //    other builder heads decide on the masks without that building
     NUM_HEAD_IDS
 };
 
-constexpr int HEAD_SIZE[NUM_HEAD_IDS] = {13, 5, 6, 4, 9, 4, 8, 4, 4, 4, 3, 5, 8, 2, 5, 2, 8, 120, 10, 5};
+constexpr int HEAD_SIZE[NUM_HEAD_IDS] = {13, 5, 6, 4, 9, 4, 8, 4, 4, 4, 3, 5, 8, 2, 5, 2, 8, 120, 10};
 
 // Policy (model) per acting type, and the heads each policy owns, in logit order.
 enum PolicyId : int { P_CORE = 0, P_BUILDER, P_GUNNER, P_SENTINEL, P_LAUNCHER, NUM_POLICIES };
@@ -105,6 +103,15 @@ struct Targets {   // (fill with targets_from_memory, rl/sim/florent_game.hpp)
 
 // A launcher at (lx, ly) throws across terrain a builder cannot walk (kept: not destroyable)
 bool crossing_launcher(int lx, int ly, const Targets* tg);
+
+// Turret self-destruct (spikes, launchers; any unit may self-destruct, checked in
+// fcode): every DESTRUCT_PERIOD rounds ((round + id) % 3 == 0) a launcher, or a
+// spike with no visible enemy within 2 tiles (not on its first turn), asks the
+// turret network (the gunner policy, P_GUNNER: gunners are not built) whether to
+// self-destruct: head HG_MODE with only {0 keep, 1 self-destruct} legal.
+constexpr int DESTRUCT_PERIOD = 3;
+bool destruct_turn(const fe::Game& g, int actor, bool first_turn);
+Decision decide_destruct(const float* gunner_logits, const Chooser& choose);
 
 // Does the unit have any legal action besides waiting? (if not: no forward)
 bool has_choice(const fe::Game& g, int actor, const int8_t* plan4 = nullptr, int own_launchers = -1, const Targets* tg = nullptr);
