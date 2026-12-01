@@ -36,7 +36,7 @@ int main(int argc, char** argv) {
                     for (int j = 1; j < 5; j++) std::cout << (s[fe::S_NAV + 5 * t + j] ? "NESW"[j - 1] : '.');
                     std::cout << "]";
                 }
-                std::cout << " econ " << s[fe::S_ECON] << "/" << s[fe::S_ECON + 1] << "/" << s[fe::S_ECON + 2] << " ti " << m.game.teams[e.team].ti << " act";
+                std::cout << " econ " << s[fe::S_ECON] << "/" << s[fe::S_ECON + 1] << "/" << s[fe::S_ECON + 2] << " ti " << m.game.teams[e.team].ti << " price conv/harv/spike " << s[fe::ACTOR_COSTS] << "/" << s[fe::ACTOR_COSTS + 2] << "/" << s[fe::ACTOR_COSTS + 7] << " act";
                 for (auto& cd : acts[m.game.round][e.id]) std::cout << " " << int(cd.kind) << ":" << cd.a << "," << cd.b << "," << cd.c;
                 std::cout << "\n";
             }
