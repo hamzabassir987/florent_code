@@ -85,15 +85,17 @@ using namespace florent_rl;
 namespace fs = std::filesystem;
 
 static int env_int(const char* k, int d) { const char* v = std::getenv(k); return v ? std::atoi(v) : d; }
-// ---- builder slots (BUILDER_SLOTS=1): 8 builder models, slot = unit id % 8, plus the
+// ---- builder slots (BUILDER_SLOTS=1): 8 builder models, slot = spawn order % 8 (the
+// core announces it on the team bus, ObsMemory::my_slot), plus the
 // base model (core, launchers, sentinel gate, turrets). Nets: 0 live base, 1 frozen
-// base, 2..9 live slots, 10..17 frozen slots. Each phase of SLOT_PHASE (500)
-// iterations one slot learns (samples, recorded); the other slots play greedy and
-// are not recorded; the base always learns.
+// base, 2..9 live slots, 10..17 frozen slots. Each phase one slot learns (samples,
+// recorded); the other slots play greedy and are not recorded; the base always
+// learns. A phase lasts SLOT_PHASE (500) iterations in which the learning slot made
+// at least SLOT_MIN (200) recorded decisions (a slot that rarely exists, e.g. the 8th
+// builder, takes longer). The phase state is kept in RUN/slot_phase.txt.
 constexpr int N_SLOTS = 8;
 static bool g_slot_mode = false;
 static int g_active_slot = 0;
-static int builder_net(int base_net, int id) { return (base_net == 0 ? 2 : 2 + N_SLOTS) + int(uint32_t(id) % N_SLOTS); }
 static float env_float(const char* k, float d) { const char* v = std::getenv(k); return v ? float(std::atof(v)) : d; }
 
 constexpr double INITIAL_LR = 3e-5, FINAL_LR = 1e-5;
@@ -273,7 +275,6 @@ struct Slot {
     const float* lg = nullptr;                            // its logits row after the forward
     bool recorded = false;                                // the last decision was recorded
     bool dec_greedy = false; int bnet = 0;
-    int learner[2] = {-1, -1};                       // slot mode: per team, the builder (entity index) the learning slot plays           // slot mode: this builder's net; greedy + not recorded (not the learning slot)
     bool sd = false; int sd_then = -1;               // turret self-destruct forward (P_GUNNER) first; then this policy (-1: none)
     bool gate = false; Candidate gate_build;              // the waiting builder asks the sentinel gate first
     bool msg_only = false;                                // the waiting builder only chooses its intention (no other choice)
@@ -404,7 +405,7 @@ static void start_game(Slot& s, const Setup& S) {
     s.swing_last = -1000;
     if (start_from_snapshot(s, S)) {
         s.start_round = 0;
-        s.started = true; s.in_round = false; s.done = false; s.learner[0] = s.learner[1] = -1; s.learner[0] = s.learner[1] = -1;
+        s.started = true; s.in_round = false; s.done = false;
         s.segs.push_back(Segment());
         event_baseline(s);
         for (int t = 0; t < 2; t++) s.ti_start[t] = s.m.game.teams[t].ti_collected;
@@ -437,7 +438,7 @@ static void start_game(Slot& s, const Setup& S) {
     s.m.win_start = 0;
     s.m.game.max_turns = S.K->game_rounds;
     s.m.game.limit_ore(ore_r, ore_seed);
-    s.started = true; s.in_round = false; s.done = false; s.learner[0] = s.learner[1] = -1;
+    s.started = true; s.in_round = false; s.done = false;
     s.segs.push_back(Segment());
     event_baseline(s);
     for (int t = 0; t < 2; t++) s.ti_start[t] = s.m.game.teams[t].ti_collected;
@@ -556,14 +557,13 @@ static void advance(Slot& s, const Setup& S, int stretch, bool restart, bool tra
             s.need = true; s.ent = a; s.policy = p; s.net = s.net_of[m.game.ents[a].team];
             s.dec_greedy = false; s.bnet = s.net;
             if (g_slot_mode && p == P_BUILDER) {
-                // one learner per team: the first builder to act (again after it dies) is
-                // played by the learning slot's model, sampled and recorded; every other
-                // builder by its own slot model (id % 8), greedy, not recorded
-                const int tm = m.game.ents[a].team;
-                int& L = s.learner[tm];
-                if (L < 0 || L >= int(m.game.ents.size()) || !m.game.ents[L].alive || m.game.ents[L].type != fe::BUILDER) L = a;
-                if (a == L) { s.bnet = s.net = (s.net_of[tm] == 0 ? 2 : 2 + N_SLOTS) + g_active_slot; s.dec_greedy = false; }
-                else { s.bnet = s.net = builder_net(s.net_of[tm], m.game.ents[a].id); s.dec_greedy = true; }
+                // spawn-order slots (the core's announcement on the team bus, ObsMemory::my_slot):
+                // a builder without its slot yet waits; the learning slot's builders sample and
+                // are recorded, the others play their own slot model greedily
+                const int sl = m.memories.at(a).my_slot, tm = m.game.ents[a].team;
+                if (sl < 0) { s.need = false; s.pos++; continue; }
+                s.bnet = s.net = (s.net_of[tm] == 0 ? 2 : 2 + N_SLOTS) + sl;
+                s.dec_greedy = sl != g_active_slot;
             }
             // sentinel gate: a builder that can build an aimed sentinel asks the gate
             // network (P_SENTINEL, on this builder's input) first; "no": a second
@@ -1756,9 +1756,16 @@ int main(int argc, char** argv) {
         }
         for (int k = 0; k < N_SLOTS; k++) all_nets.push_back(&slot_net[k]);
         for (int k = 0; k < N_SLOTS; k++) all_nets.push_back(&slot_frozen[k]);
-        std::cout << "train: builder slots on: 8 builder models (slot = id % 8), one learns per phase of " << SLOT_PHASE << " iterations" << std::endl;
+        std::cout << "train: builder slots on: 8 builder models (slot = spawn order % 8, announced by the core), one learns per phase of " << SLOT_PHASE << " counted iterations" << std::endl;
     }
     std::unique_ptr<FusedAdam> opt_slot; int opt_slot_k = -1;
+    const int SLOT_MIN = env_int("SLOT_MIN", 200);
+    int slot_phase_k = 0, slot_phase_done = 0;           // the learning slot, its counted iterations
+    const fs::path slot_phase_file = run_dir / "slot_phase.txt";
+    if (g_slot_mode && start_iter > 0 && fs::exists(slot_phase_file)) {
+        std::ifstream f(slot_phase_file); f >> slot_phase_k >> slot_phase_done;
+        std::cout << "train: slot phase resumed: slot " << slot_phase_k << ", " << slot_phase_done << " iterations done" << std::endl;
+    }
     std::vector<torch::Tensor> slot_params;
 
     std::vector<torch::Tensor> pol_params, val_params;
@@ -1810,13 +1817,12 @@ int main(int argc, char** argv) {
         opt_pol.set_lr(K.actor_lr);
         opt_val.set_lr(K.critic_lr);
         if (g_slot_mode) {
-            g_active_slot = ((it - 1) / SLOT_PHASE) % N_SLOTS;
+            g_active_slot = slot_phase_k;
             if (opt_slot_k != g_active_slot) {                // a new phase: that slot's builder network, its own Adam
                 slot_params = slot_net[g_active_slot]->actors[P_BUILDER]->parameters();
                 opt_slot = std::make_unique<FusedAdam>(slot_params, K.actor_lr);
                 opt_slot_k = g_active_slot;
-                std::cout << "  slots       phase: builder slot " << g_active_slot << " learns (iterations "
-                          << ((it - 1) / SLOT_PHASE) * SLOT_PHASE + 1 << ".." << ((it - 1) / SLOT_PHASE + 1) * SLOT_PHASE << ")" << std::endl;
+                std::cout << "  slots       phase: builder slot " << g_active_slot << " learns (" << slot_phase_done << "/" << SLOT_PHASE << " iterations done)" << std::endl;
             }
             opt_slot->set_lr(K.actor_lr);
         }
@@ -2392,6 +2398,15 @@ int main(int argc, char** argv) {
 
         // ---- log
         long recs = 0; for (auto& x : samples) recs += long(x.recs.size());
+        if (g_slot_mode) {                                   // the phase: count this iteration if the learning slot played enough
+            long nb = 0; for (auto& x : samples) nb += x.policy == P_BUILDER;
+            const bool counted = nb >= SLOT_MIN;
+            if (counted) slot_phase_done++;
+            std::cout << "  slots       learning slot " << slot_phase_k << ": " << nb << " recorded decisions"
+                      << (counted ? "" : " (too few: this iteration does not count)") << ", phase " << slot_phase_done << "/" << SLOT_PHASE << std::endl;
+            if (slot_phase_done >= SLOT_PHASE) { slot_phase_k = (slot_phase_k + 1) % N_SLOTS; slot_phase_done = 0; }
+            std::ofstream f(slot_phase_file); f << slot_phase_k << " " << slot_phase_done << "\n";
+        }
         const double pl_mean = pl_sum / std::max(1, n_steps), ent_mean = ent_sum / std::max(1, n_steps);
         const double vl_mean = vl_sum / std::max(1, v_steps), kl_mean = kl_sum / std::max(1, n_steps);
         const long clip_total = std::max(1L, nrec);

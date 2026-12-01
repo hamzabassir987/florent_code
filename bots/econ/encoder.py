@@ -188,6 +188,11 @@ class ObsMemory:
         self.born, self.last_spawn_react, self.snap_spawn = -1, -1000, False
         self.core_alarm_round, self.last_hp = -1, -1
         self.spawned_now = self.core_alarm_now = self.is_builder = False
+        # builder slots (spawn order, as obs.cpp): the core numbers and announces its spawns
+        self.spawn_count, self.last_spawn_slot, self.last_spawn_off, self.ann_left = 0, -1, -1, 0
+        self.pend = []                               # the core: pending announcements [slot, off, sends left]
+        self.my_slot, self.born_tile = -1, -1
+        self.ann = []                                # recent announcements read: (slot, off, round, core)
         self.sym_alive, self.sym = 7, -1
         # a pit lies on the mirror axis: x pit -> mirror x (1), y pit -> mirror y (2)
         if pit_axis >= 0:
@@ -347,6 +352,13 @@ class ObsMemory:
                 if tag == TAG_CORE:
                     if v & W_CORE_ALARM:
                         self.core_alarm_round = max(self.core_alarm_round, rr)
+                    sl = (v >> 18) & 15              # a spawn announcement: slot + 1, the spawn tile's offset
+                    if sl > 0 and (self.is_builder or self.born < 0) and self.my_slot < 0:
+                        a = (sl - 1, (v >> 22) & 15, rr, v & 0x7FF)
+                        if a not in self.ann:
+                            if len(self.ann) == 8:
+                                self.ann.pop(0)
+                            self.ann.append(a)
                     continue
                 if rnd - rr > MYB_TTL:
                     continue
@@ -435,7 +447,7 @@ class ObsMemory:
 
         r6 = (rnd & 63) << 17
         r3 = (rnd & 7) << 27
-        core_status = typ == CORE and (self.core_alarm_now or self.spawned_now)
+        core_status = typ == CORE and (self.core_alarm_now or self.spawned_now or self.ann_left > 0)
         self.bus_q[G_MYB] = [it for it in self.bus_q[G_MYB]
                              if (it.key == 0 and self.is_builder) or (it.key == TAG_CORE and core_status)]
         if self.is_builder:
@@ -448,7 +460,14 @@ class ObsMemory:
             if (it.anchor >= 0 and _cheb(it.anchor, t, W) >= 2) or new_msg:
                 it.due = min(it.due, rnd)
         if core_status:
-            it = want(G_MYB, TAG_CORE, (ay * W + ax) | (TAG_CORE << 11) | r3 | (W_CORE_ALARM if self.core_alarm_now else 0), False)
+            ann = 0
+            if self.pend:                            # the oldest pending announcement; to the back (3 sends each)
+                s0, o0, l0 = self.pend.pop(0)
+                ann = (s0 + 1) << 18 | o0 << 22
+                if l0 - 1 > 0:
+                    self.pend.append([s0, o0, l0 - 1])
+            self.ann_left = len(self.pend)
+            it = want(G_MYB, TAG_CORE, (ay * W + ax) | (TAG_CORE << 11) | r3 | (W_CORE_ALARM if self.core_alarm_now else 0) | ann, False)
             it.due = min(it.due, rnd)
         tags = set(tag for _, tag in enemy_bots)
         self.bus_q[G_EB] = [it for it in self.bus_q[G_EB] if it.key in tags]
@@ -528,6 +547,19 @@ class ObsMemory:
                 for it in q:
                     it.due = min(it.due, rnd)
 
+    def note_spawn(self, core_x, core_y, x, y):
+        """The core: record a spawn on (x, y) (after a successful spawn; as note_spawn in C++)."""
+        self.last_spawn_slot = self.spawn_count % 8
+        self.spawn_count += 1
+        dx, dy = x - core_x, y - core_y
+        self.last_spawn_off = (dx + 1) + 4 * (dy + 1) if -1 <= dx <= 2 and -1 <= dy <= 2 else -1
+        self.spawned_now = True
+        if self.last_spawn_off >= 0:                 # repeated on 3 core turns (as C++)
+            if len(self.pend) == 4:
+                self.pend.pop(0)
+            self.pend.append([self.last_spawn_slot, self.last_spawn_off, 2])
+        self.ann_left = len(self.pend)
+
     def gone_report(self, unit_id, rnd, x, y, typ):
         """A turret about to self-destruct: (slot, word), the G_MINE removal of its own
         tile written straight to the store (as gone_report in C++); clears the tile
@@ -579,7 +611,14 @@ class ObsMemory:
             if grp == G_MYB and best.key == TAG_CORE and self.spawned_now:
                 full |= W_SPAWN
                 self.spawned_now = False
-            out.append((BUS_BASE[grp] + k % BUS_SIZE[grp], full))
+            # G_MYB: the core's report has its own slot, builders use the other 3 (as obs.cpp)
+            if grp != G_MYB:
+                slot = BUS_BASE[grp] + k % BUS_SIZE[grp]
+            elif best.key == TAG_CORE:
+                slot = BUS_BASE[grp]
+            else:
+                slot = BUS_BASE[grp] + 1 + k % (BUS_SIZE[grp] - 1)
+            out.append((slot, full))
         return out
 
     def update(self, ad):
@@ -587,7 +626,25 @@ class ObsMemory:
         team = self.team
         if self.born < 0:
             self.born = r
+            px, py = ad.actor_pos()
+            self.born_tile = py * W + px
         self.is_builder = ad.actor_state()[0] == BUILDER
+        if self.is_builder and self.my_slot < 0 and self.born_tile >= 0:
+            best = None                              # the earliest announcement from its birth round on, for its first tile
+            for a in self.ann:
+                if a[2] < self.born or a[2] - self.born > 16:
+                    continue
+                dx, dy = self.born_tile % W - a[3] % W, self.born_tile // W - a[3] // W
+                if not (-1 <= dx <= 2 and -1 <= dy <= 2) or (dx + 1) + 4 * (dy + 1) != a[1]:
+                    continue
+                if best is None or a[2] < best[2]:
+                    best = a
+            if best is not None:
+                self.my_slot = best[0]
+                self.ann = []
+            elif r - self.born > 16:                 # never announced: a fallback slot (as C++)
+                self.my_slot = ad.actor_id() % 8
+                self.ann = []
         gone_eatk, gone_mine, enemy_bots, enemy_near = [], [], [], False
         vis_t = []
         for x, y, ter, b, u in ad.visible_info():

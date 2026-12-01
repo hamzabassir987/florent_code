@@ -481,8 +481,9 @@ class Player:
                 self.reversals = self.reversals + 1 if self.last_move > 0 and d == _OPPOSITE[self.last_move] else 0
                 self.last_move = d
             HEADS.apply(api, a)
-            if a[0] == "spawn":                     # team bus: the core's next report carries the spawn bit
-                self.actor_encoder.memories[ct.get_id()].spawned_now = True
+            if a[0] == "spawn":                     # team bus: the core's next report carries the spawn bit + slot
+                cp = ct.get_position()
+                self.actor_encoder.memories[ct.get_id()].note_spawn(cp.x, cp.y, a[1], a[2])
         self.learned_turns += 1
         if VERBOSE:
             print("LEARNED", ct.get_current_round(), p, actions, ct.get_cpu_time_elapsed())

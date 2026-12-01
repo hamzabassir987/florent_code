@@ -40,6 +40,8 @@ void ObsMemory::init(const Game& g, int team_) {
     rep_bot_tile.assign(128, -1); rep_bot_round.assign(128, -1);
     born = -1; last_spawn_react = -1000; snap_spawn = false; core_alarm_round = -1;
     last_hp = -1; spawned_now = false; core_alarm_now = false; is_builder = false;
+    spawn_count = 0; last_spawn_slot = -1; last_spawn_off = -1; my_slot = -1; born_tile = -1; ann_left = 0; pend_n = 0;
+    ann_n = 0;
     sym_alive = 7; sym = -1;
     // a pit lies on the mirror axis (controller get_pit): x pit -> mirror x, y pit -> mirror y
     if (g_bus.use_pit && g.pit_axis >= 0) sym_alive = uint8_t(1u << (g.pit_axis == 0 ? 1 : 2));
@@ -293,7 +295,17 @@ void ObsMemory::merge_store(const int64_t* store, int round) {
         snap.insert(uint32_t(grp) << 28 | content_g(grp, w));
         if (grp == G_MYB) {
             const int tag = (w >> 11) & 63, rr = round_from3(round, (w >> 27) & 7);
-            if (tag == TAG_CORE) { if (w & W_CORE_ALARM) core_alarm_round = std::max(core_alarm_round, rr); continue; }
+            if (tag == TAG_CORE) {
+                if (w & W_CORE_ALARM) core_alarm_round = std::max(core_alarm_round, rr);
+                const int sl = int(w >> 18 & 15u);   // a spawn announcement: slot + 1, the spawn tile's offset
+                if (sl > 0 && (is_builder || born < 0) && my_slot < 0) {
+                    const Ann a{sl - 1, int(w >> 22 & 15u), rr, t};
+                    bool dup = false;
+                    for (int k = 0; k < ann_n; k++) dup |= ann[k].slot == a.slot && ann[k].off == a.off && ann[k].round == a.round && ann[k].core == a.core;
+                    if (!dup) { if (ann_n == 8) { for (int k = 1; k < 8; k++) ann[k - 1] = ann[k]; ann_n = 7; } ann[ann_n++] = a; }
+                }
+                continue;
+            }
             if (round - rr > MYB_TTL) continue;
             tag_msg[tag] = uint16_t((w >> 17) & ((1u << MSG_BITS) - 1));
             place_reported_bot(*this, team, tag, t, rr);
@@ -380,8 +392,22 @@ void ObsMemory::update(const Game& g, int actor) {
     g.nearby_tiles(actor, -1, tiles);
     const int round = g.round, enemy = 1 - team;
     const Entity& me = g.ents[actor];
-    if (born < 0) born = round;
+    if (born < 0) { born = round; born_tile = me.y * W + me.x; }
     is_builder = me.type == BUILDER;
+    // a builder without a slot: the fresh core announcement for its first tile
+    // (the earliest announcement from its birth round on, for its first tile)
+    if (is_builder && my_slot < 0 && born_tile >= 0) {
+        int best = -1;
+        for (int k = 0; k < ann_n; k++) {
+            const Ann& a = ann[k];
+            if (a.round < born || a.round - born > 16) continue;
+            const int dx = born_tile % W - a.core % W, dy = born_tile / W - a.core / W;
+            if (dx < -1 || dx > 2 || dy < -1 || dy > 2 || (dx + 1) + 4 * (dy + 1) != a.off) continue;
+            if (best < 0 || a.round < ann[best].round) best = k;
+        }
+        if (best >= 0) { my_slot = ann[best].slot; ann_n = 0; }
+        else if (round - born > 16) { my_slot = int(uint32_t(me.id) % 8u); ann_n = 0; }   // never announced: a fallback slot
+    }
     std::vector<std::pair<int, int>> gone_eatk, gone_mine;   // (tile, code) of buildings seen gone now
     std::vector<int> gone_conv;                              // our conveyors / splitters seen gone now
     std::vector<std::pair<int, int>> enemy_bots;             // (tile, tag) visible now
@@ -516,7 +542,7 @@ void ObsMemory::update(const Game& g, int actor) {
         std::vector<BusItem> q;
         for (auto& it : bus_q[G_MYB]) {
             if (it.key == 0 && is_builder) q.push_back(it);
-            if (it.key == uint32_t(TAG_CORE) && me.type == CORE && (core_alarm_now || spawned_now)) q.push_back(it);
+            if (it.key == uint32_t(TAG_CORE) && me.type == CORE && (core_alarm_now || spawned_now || ann_left > 0)) q.push_back(it);
         }
         bus_q[G_MYB] = q;
         const uint32_t r3 = uint32_t(round & 7) << 27;
@@ -529,8 +555,18 @@ void ObsMemory::update(const Game& g, int actor) {
             BusItem& it = want(G_MYB, 0, uint32_t(t) | (tag << 11) | (msg << 17) | r3, false);
             if ((it.anchor >= 0 && cheb(it.anchor, t, W) >= 2) || new_msg) it.due = std::min(it.due, round);
         }
-        if (me.type == CORE && (core_alarm_now || spawned_now)) {
-            BusItem& it = want(G_MYB, TAG_CORE, uint32_t(me.y * W + me.x) | (uint32_t(TAG_CORE) << 11) | r3 | (core_alarm_now ? W_CORE_ALARM : 0u), false);
+        if (me.type == CORE && (core_alarm_now || spawned_now || ann_left > 0)) {
+            // the oldest pending announcement this turn; it goes to the back (3 sends each)
+            uint32_t ann = 0;
+            if (pend_n > 0) {
+                ann = uint32_t(pend_slot[0] + 1) << 18 | uint32_t(pend_off[0]) << 22;
+                const int s0 = pend_slot[0], o0 = pend_off[0], l0 = pend_left[0] - 1;
+                for (int k = 1; k < pend_n; k++) { pend_slot[k - 1] = pend_slot[k]; pend_off[k - 1] = pend_off[k]; pend_left[k - 1] = pend_left[k]; }
+                pend_n--;
+                if (l0 > 0) { pend_slot[pend_n] = s0; pend_off[pend_n] = o0; pend_left[pend_n] = l0; pend_n++; }
+            }
+            ann_left = pend_n;
+            BusItem& it = want(G_MYB, TAG_CORE, uint32_t(me.y * W + me.x) | (uint32_t(TAG_CORE) << 11) | r3 | (core_alarm_now ? W_CORE_ALARM : 0u) | ann, false);
             it.due = std::min(it.due, round);       // every turn while there is something to say
         }
     }
@@ -674,7 +710,11 @@ void ObsMemory::next_reports(uint64_t unit_id, int round, std::vector<std::pair<
         best->sent_word = w;
         uint32_t full = W_MARK | w | (grp == G_MYB ? 0u : extra_bits());
         if (grp == G_MYB && best->key == uint32_t(TAG_CORE) && spawned_now) { full |= W_SPAWN; spawned_now = false; }
-        out.push_back({BUS_BASE[grp] + int(k % uint64_t(BUS_SIZE[grp])), full});
+        // G_MYB: the core's report has its own slot (BUS_BASE), builders use the other 3
+        // (a builder's slot can no longer collide with the core's spawn announcement)
+        const int slot = grp != G_MYB ? BUS_BASE[grp] + int(k % uint64_t(BUS_SIZE[grp]))
+                       : best->key == uint32_t(TAG_CORE) ? BUS_BASE[grp] : BUS_BASE[grp] + 1 + int(k % uint64_t(BUS_SIZE[grp] - 1));
+        out.push_back({slot, full});
     }
 }
 

@@ -56,7 +56,10 @@ int Match::act(int entity,const Candidate& c){
     }
     const int r = apply_candidate(game,entity,c);
     // the core just spawned a builder: its next report carries the spawn bit (team bus)
-    if (r == fe::OK && c.kind == ActionKind::Spawn) { auto it = memories.find(entity); if (it != memories.end()) it->second.spawned_now = true; }
+    if (r == fe::OK && c.kind == ActionKind::Spawn) {   // the core's next report carries the spawn bit + the slot
+        auto it = memories.find(entity);
+        if (it != memories.end()) it->second.note_spawn(game.ents[entity].x, game.ents[entity].y, c.a, c.b);
+    }
     return r;
 }
 void Match::observe(int entity) {

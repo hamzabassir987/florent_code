@@ -140,3 +140,5 @@ extern "C" int fe_obs_gone_report(void* p, long long unit_id, int round, int x, 
     *slot = w.first; *word = (long long)w.second;
     return 1;
 }
+extern "C" void fe_obs_note_spawn(void* p, int cx, int cy, int x, int y) { static_cast<fe::ObsMemory*>(p)->note_spawn(cx, cy, x, y); }
+extern "C" int fe_obs_my_slot(void* p) { return static_cast<fe::ObsMemory*>(p)->my_slot; }

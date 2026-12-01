@@ -201,6 +201,27 @@ struct ObsMemory {
     int last_hp = -1;                      // its HP at its previous turn
     bool spawned_now = false;              // it spawned a builder (set by the caller after the action)
     bool is_builder = false;
+    // builder slots (spawn order): the core numbers its spawns (k-th spawn: slot k % 8) and
+    // announces each on its next core report (slot + the spawn tile's offset from the core);
+    // the new builder takes the announcement that matches its first tile
+    int spawn_count = 0, last_spawn_slot = -1, last_spawn_off = -1;   // the core's (set by the caller on a spawn)
+    int pend_slot[4], pend_off[4], pend_left[4], pend_n = 0;          // the core: pending announcements (3 sends each, in turn)
+    int ann_left = 0;                                                  // the core: pending announcements left (pend_n > 0)
+    int my_slot = -1, born_tile = -1;                                  // a builder's: its slot (-1 not known yet), first tile
+    struct Ann { int slot, off, round, core; };
+    Ann ann[8]; int ann_n = 0;                                        // recent announcements read (merge_store)
+    // the core: record a spawn on (x, y) (call after a successful spawn)
+    void note_spawn(int core_x, int core_y, int x, int y) {
+        last_spawn_slot = spawn_count++ % 8;
+        const int dx = x - core_x, dy = y - core_y;
+        last_spawn_off = (dx >= -1 && dx <= 2 && dy >= -1 && dy <= 2) ? (dx + 1) + 4 * (dy + 1) : -1;
+        spawned_now = true;
+        if (last_spawn_off >= 0) {         // repeated on 3 core turns (a single word can be overwritten)
+            if (pend_n == 4) { for (int k = 1; k < 4; k++) { pend_slot[k - 1] = pend_slot[k]; pend_off[k - 1] = pend_off[k]; pend_left[k - 1] = pend_left[k]; } pend_n = 3; }
+            pend_slot[pend_n] = last_spawn_slot; pend_off[pend_n] = last_spawn_off; pend_left[pend_n] = 2; pend_n++;
+        }
+        ann_left = pend_n;
+    }
     void merge_store(const int64_t* store16, int round);
     // the reports to write this turn: (slot, word) pairs, at most one per group
     void next_reports(uint64_t unit_id, int round, std::vector<std::pair<int, uint32_t>>& out);

@@ -198,7 +198,7 @@ def play_unit(L, g, a, typ, rng, W, H):
                 sx = x + rng.randint(-2, 2)
                 sy = y + rng.randint(-2, 2)
                 if L.fe_can_spawn(g, a, sx, sy) == 0:
-                    return L.fe_spawn(g, a, sx, sy) == 0
+                    return (x, y, sx, sy) if L.fe_spawn(g, a, sx, sy) == 0 else None
         else:
             vo = team(L, g, o[2])[1]
             if vo > 0 and L.fe_can_convert(g, a, vo) == 0:
@@ -321,9 +321,17 @@ def run_game(L, map_path, seed, rounds, rng, stats):
                     stats["mine_encodings"] = stats.get("mine_encodings", 0) + 1
                 if bad:
                     stats["bad"] += bad
-                if play_unit(L, g, a, typ, rng, W, H) is True:
-                    L.fe_obs_set_spawned(cpp_mem[a])
-                    py_mem[a].spawned_now = True
+                sp = play_unit(L, g, a, typ, rng, W, H)
+                if isinstance(sp, tuple):        # the core spawned: slot announcement on both sides
+                    L.fe_obs_note_spawn(cpp_mem[a], *sp)
+                    py_mem[a].note_spawn(*sp)
+                if typ == BUILDER:               # spawn-order slots agree
+                    cs, ps = L.fe_obs_my_slot(cpp_mem[a]), py_mem[a].my_slot
+                    stats["slots_known"] = stats.get("slots_known", 0) + (cs >= 0)
+                    stats["slot_turns"] = stats.get("slot_turns", 0) + 1
+                    if cs != ps:
+                        stats["bad"] += 1
+                        print("SLOT mismatch", cs, ps)
             L.fe_end_round(g)
     finally:
         for p in cpp_mem.values():
@@ -595,6 +603,7 @@ def main():
     print(f"encodings showing a known hidden enemy mine (C_MINE): {stats.get('mine_encodings', 0)}")
     print(f"team reports posted: {stats.get('reports', 0)} (with the spawn bit: {stats.get('spawn_bits', 0)})")
     print(f"unit turns with the map symmetry resolved: {stats.get('sym_known', 0)} of {stats['units']}")
+    print(f"builder turns with a spawn-order slot known: {stats.get('slots_known', 0)} of {stats.get('slot_turns', 0)}")
     print(f"turret/core reach checks: {stats['turret_core_checks']}")
     print(f"python encode: median {med:.3f} ms, p95 {p95:.3f} ms per unit")
     print(f"elapsed {time.time() - t0:.1f}s")
