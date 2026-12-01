@@ -2200,16 +2200,52 @@ int main(int argc, char** argv) {
                 n1 += ch[i] == 1;
                 n_spike += gate_batch[gk][i].utype == fe::SPIKE; n_launch += gate_batch[gk][i].utype == fe::LAUNCHER;
             }
-            // the turret: batches of TURRET_MB (1500), half self-destruct and half keep
-            // samples (the rarer side drawn again when it runs out, so a batch is always
-            // full), at most 10 steps an update; what is left over is not used.
+            // the turret: batches of TURRET_MB (1500), half self-destruct and half keep.
+            // Self-destruct samples are rare: they are also carried over the last
+            // SD_CARRY (4) iterations, and each is used at most SD_REPEAT (3) times an
+            // update; when they run out the batch is filled with keep samples (always
+            // full). At most 10 steps an update; what is left over is not used.
             // BALANCE_TURRET=0: plain shuffled minibatches as the gate.
             static const bool BAL = env_int("BALANCE_TURRET", 1) != 0;
             static const long TURRET_MB = env_int("TURRET_MB", 1500);
+            static const int SD_CARRY = env_int("SD_CARRY", 4), SD_REPEAT = env_int("SD_REPEAT", 3);
             const bool balanced = gk == 1 && BAL;
+            static std::vector<long> sd_ch; static std::vector<float> sd_olp, sd_adv; static std::vector<int> sd_born;
+            static torch::Tensor sd_sp, sd_sc;
+            torch::Tensor HSP = gate_sp[gk], HSC = gate_sc[gk];
+            long n_carried = 0;
+            if (balanced) {
+                // the self-destruct samples of the last SD_CARRY - 1 iterations (this one's are added below)
+                std::vector<long> keep_rows;
+                for (size_t j = 0; j < sd_born.size(); j++) if (it - sd_born[j] < SD_CARRY) keep_rows.push_back(long(j));
+                if (keep_rows.size() != sd_born.size()) {
+                    std::vector<long> c2; std::vector<float> o2, a2; std::vector<int> b2;
+                    for (long j : keep_rows) { c2.push_back(sd_ch[j]); o2.push_back(sd_olp[j]); a2.push_back(sd_adv[j]); b2.push_back(sd_born[j]); }
+                    sd_ch.swap(c2); sd_olp.swap(o2); sd_adv.swap(a2); sd_born.swap(b2);
+                    if (keep_rows.empty()) { sd_sp = torch::Tensor(); sd_sc = torch::Tensor(); }
+                    else { auto ki = torch::tensor(keep_rows, torch::kLong); sd_sp = sd_sp.index_select(0, ki); sd_sc = sd_sc.index_select(0, ki); }
+                }
+                n_carried = long(sd_born.size());
+                if (n_carried) {
+                    HSP = torch::cat({HSP, sd_sp}); HSC = torch::cat({HSC, sd_sc});
+                    ch.insert(ch.end(), sd_ch.begin(), sd_ch.end());
+                    olp.insert(olp.end(), sd_olp.begin(), sd_olp.end()); adv.insert(adv.end(), sd_adv.begin(), sd_adv.end());
+                }
+                // this iteration's self-destruct samples join the carried ones (for the next updates)
+                std::vector<long> mine;
+                for (long i = 0; i < n; i++) if (ch[i] == 1) mine.push_back(i);
+                if (!mine.empty()) {
+                    auto mi = torch::tensor(mine, torch::kLong);
+                    auto msp = gate_sp[gk].index_select(0, mi), msc = gate_sc[gk].index_select(0, mi);
+                    sd_sp = sd_sp.defined() ? torch::cat({sd_sp, msp}) : msp; sd_sc = sd_sc.defined() ? torch::cat({sd_sc, msc}) : msc;
+                    for (long i : mine) { sd_ch.push_back(1); sd_olp.push_back(olp[i]); sd_adv.push_back(adv[i]); sd_born.push_back(it); }
+                }
+            }
+            const long n_all = n + n_carried;
             std::vector<long> pool1, pool0;
-            for (long i = 0; i < n; i++) (ch[i] == 1 ? pool1 : pool0).push_back(i);
-            auto GSP = gate_sp[gk].to(dev), GSC = gate_sc[gk].to(dev);
+            for (long i = 0; i < n_all; i++) (ch[i] == 1 ? pool1 : pool0).push_back(i);
+            std::vector<int> used(n_all, 0);
+            auto GSP = HSP.to(dev), GSC = HSC.to(dev);
             auto GCH = torch::tensor(ch, torch::kLong).to(dev), GOLP = torch::tensor(olp).to(dev), GADV = torch::tensor(adv).to(dev);
             std::vector<long> ord(n); std::iota(ord.begin(), ord.end(), 0);
             std::mt19937 gshuf(uint32_t(it) * 40503u + 7u + uint32_t(gk));
@@ -2231,8 +2267,15 @@ int main(int argc, char** argv) {
                 for (long st = 0; st < STEPS; st++) {
                     std::vector<long> bix;
                     if (balanced) {
-                        const long h1 = pool0.empty() ? MB : pool1.empty() ? 0 : MB / 2;
-                        draw(pool1, p1, h1, bix);
+                        // up to half self-destruct, each sample at most SD_REPEAT times this update
+                        const long h1 = pool0.empty() ? MB : MB / 2;
+                        if (!pool1.empty() && p1 == 0) std::shuffle(pool1.begin(), pool1.end(), gshuf);
+                        for (long tries = 0; long(bix.size()) < h1 && tries < long(pool1.size()); tries++) {
+                            const long i = pool1[p1]; p1 = (p1 + 1) % pool1.size();
+                            if (p1 == 0) std::shuffle(pool1.begin(), pool1.end(), gshuf);
+                            if (used[i] >= SD_REPEAT) continue;
+                            used[i]++; bix.push_back(i); tries = -1;
+                        }
                         draw(pool0, p0, MB - long(bix.size()), bix);
                     } else {
                         const long b0 = st * MB, b1 = std::min(n, b0 + MB);
@@ -2262,8 +2305,9 @@ int main(int argc, char** argv) {
             std::cout << std::defaultfloat << std::setprecision(4) << "  " << GATES[gk].name << ": update " << gsteps << " steps x " << MB << ": surrogate " << gsurr / std::max(1L, gsteps)
                       << "  entropy " << gent / std::max(1L, gsteps) << "  kl " << gkl / std::max(1L, gsteps)
                       << "  P(" << (gk ? "self-destruct" : "place") << ") now " << pl.select(1, 1).mean().item<double>() << " (in the batch: "
-                      << std::count(ch.begin(), ch.end(), 1L) << "/" << n << ")";
-            if (gk == 1) std::cout << "  spike " << n_spike << " / launcher " << n_launch << " decisions" << (balanced ? ", batches half self-destruct / half keep" : "");
+                      << std::count(ch.begin(), ch.begin() + n, 1L) << "/" << n << ")";
+            if (gk == 1) std::cout << "  spike " << n_spike << " / launcher " << n_launch << " decisions"
+                                   << (balanced ? ", batches up to half self-destruct (+" + std::to_string(n_carried) + " carried)" : std::string());
             std::cout << std::endl;
         }
         const auto t_upd = std::chrono::steady_clock::now();
