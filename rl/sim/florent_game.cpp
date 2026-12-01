@@ -223,6 +223,7 @@ Match Match::mirrored(int side, bool clone_first) const {
     for (size_t i = 0; i < g.ents.size(); i++)
         if (g.ents[i].alive && g.ents[i].team == side && g.ents[i].type != fe::CORE) mine.push_back(int(i));
     std::sort(mine.begin(), mine.end(), [&](int a, int b) { return g.ents[a].seq < g.ents[b].seq; });
+    std::vector<std::pair<int, int>> images;          // (original, its image): the image keeps the original's builder slot
     long seq = std::max(g.ents[g.teams[0].core].seq, g.ents[g.teams[1].core].seq) + 1;
     for (int i : mine) {
         const fe::Entity e = g.ents[i];
@@ -231,6 +232,7 @@ Match Match::mirrored(int side, bool clone_first) const {
         const bool busy = !g.inb(x, y) || (is_bot ? g.bot[g.idx(x, y)] >= 0 : g.bld[g.idx(x, y)] >= 0);
         if (busy) { g.kill(i); continue; }            // its mirror tile is taken (by one of ours): neither stays
         const int j = g.create(e.type, other, x, y, mirror_dir(e.dir, s));
+        images.push_back({i, j});
         fe::Entity& n = g.ents[j];
         n.hp = e.hp; n.max_hp = e.max_hp; n.acd = e.acd; n.mcd = e.mcd; n.hcd = e.hcd;
         n.stored = e.stored; n.res = e.res; n.stack_id = e.stored ? g.new_id() : 0;
@@ -279,6 +281,17 @@ Match Match::mirrored(int side, bool clone_first) const {
         m.born = std::max(0, g.round - 100);      // not a late newcomer (it does not wait to post)
         c.memories.emplace(int(i), std::move(m));
     }
+    // builder slots (spawn order) and the cores' spawn counters carry over: an original
+    // and its image share the original's slot; both cores continue the side's count
+    auto old_mem = [&](int u) -> const fe::ObsMemory* { auto it = memories.find(u); return it == memories.end() ? nullptr : &it->second; };
+    for (auto [i, j] : images) {
+        const fe::ObsMemory* om = old_mem(i);
+        if (!om) continue;
+        if (c.memories.count(i)) c.memories.at(i).my_slot = om->my_slot;
+        if (c.memories.count(j)) c.memories.at(j).my_slot = om->my_slot;
+    }
+    if (const fe::ObsMemory* cm = old_mem(game.teams[side].core))
+        for (int t = 0; t < 2; t++) if (c.memories.count(g.teams[t].core)) c.memories.at(g.teams[t].core).spawn_count = cm->spawn_count;
     return c;
 }
 }

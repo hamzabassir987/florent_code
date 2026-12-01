@@ -218,12 +218,14 @@ struct Snap {
     std::string label;             // games.csv kind of the game it came from + what triggered it
     std::string base;              // the map kind of the game it came from (no snapshot prefixes)
 };
+// kinds 3..10 (builder slots): the state when a builder of slot k - 3 got its slot.
+static constexpr int SNAP_KINDS = 11;
 struct SnapBuffer {
     std::mutex mu;
-    std::deque<Snap> q[3];
+    std::deque<Snap> q[SNAP_KINDS];
     size_t bytes = 0, cap = 0;
     int repeat = 1;                // uses of each saved state (snap_repeat)
-    long added[3] = {0, 0, 0}, started[3] = {0, 0, 0}, dropped = 0;
+    long added[SNAP_KINDS] = {}, started[SNAP_KINDS] = {}, dropped = 0;
     void add(Snap&& sn) {
         std::lock_guard<std::mutex> lk(mu);
         sn.uses = repeat;
@@ -232,8 +234,9 @@ struct SnapBuffer {
         trim();
     }
     void trim() {                  // oldest first, alternating kinds from the larger queue
-        while (bytes > cap && (!q[0].empty() || !q[1].empty() || !q[2].empty())) {
-            int big = 0; for (int k = 1; k < 3; k++) if (q[k].size() > q[big].size()) big = k;
+        while (bytes > cap) {
+            int big = 0; for (int k = 1; k < SNAP_KINDS; k++) if (q[k].size() > q[big].size()) big = k;
+            if (q[big].empty()) break;
             auto& d = q[big];
             bytes -= d.front().bytes; d.pop_front(); dropped++;
         }
@@ -275,6 +278,7 @@ struct Slot {
     const float* lg = nullptr;                            // its logits row after the forward
     bool recorded = false;                                // the last decision was recorded
     bool dec_greedy = false; int bnet = 0;
+    std::vector<uint8_t> slot_seen;                  // slot mode: builders already counted for the spawn states (per entity index)
     bool sd = false; int sd_then = -1;               // turret self-destruct forward (P_GUNNER) first; then this policy (-1: none)
     bool gate = false; Candidate gate_build;              // the waiting builder asks the sentinel gate first
     bool msg_only = false;                                // the waiting builder only chooses its intention (no other choice)
@@ -379,8 +383,23 @@ static void check_events(Slot& s) {
     s.snap_new.push_back(std::move(sn));
 }
 
+static float g_slot_snap_share = 0.5f, g_slot_snap_p = 0.5f;   // SLOT_SNAP_SHARE / SLOT_SNAP_P
 static bool start_from_snapshot(Slot& s, const Setup& S) {
     if (!s.snap_ok) return false;
+    // builder slots: a share of the saved-state starts from the learning slot's spawn states
+    if (g_slot_mode && !s.fresh && std::uniform_real_distribution<float>(0.f, 1.f)(s.rng) < g_slot_snap_share) {
+        std::shared_ptr<const Match> sm; std::string label, base;
+        if (g_snaps.take(3 + g_active_slot, s.rng, sm, label, &base)) {
+            s.base_kind = base;
+            if (S.K->snap_mirror) { const int side = int(s.rng() & 1); s.m = sm->mirrored(side, (s.rng() & 1) != 0); label += side ? "_mB" : "_mA"; }
+            else s.m = sm->snapshot();
+            s.m.win_start = s.m.game.round;
+            s.m.game.max_turns = s.m.game.round + S.K->game_rounds;
+            s.map_path = sm->map_path; s.seed = sm->seed;
+            s.kind = "snapslot" + std::to_string(g_active_slot) + "_" + label + "_" + base;
+            return true;
+        }
+    }
     const float u = std::uniform_real_distribution<float>(0.f, 1.f)(s.rng);
     // fresh slots: only the (older) event / swing shares; the others: event, swing, else random
     int kind = u < S.K->snap_event ? 0 : u < S.K->snap_event + S.K->snap_swing ? 1 : (s.fresh ? -1 : 2);
@@ -405,7 +424,7 @@ static void start_game(Slot& s, const Setup& S) {
     s.swing_last = -1000;
     if (start_from_snapshot(s, S)) {
         s.start_round = 0;
-        s.started = true; s.in_round = false; s.done = false;
+        s.started = true; s.in_round = false; s.done = false; s.slot_seen.clear(); s.slot_seen.clear();
         s.segs.push_back(Segment());
         event_baseline(s);
         for (int t = 0; t < 2; t++) s.ti_start[t] = s.m.game.teams[t].ti_collected;
@@ -438,7 +457,7 @@ static void start_game(Slot& s, const Setup& S) {
     s.m.win_start = 0;
     s.m.game.max_turns = S.K->game_rounds;
     s.m.game.limit_ore(ore_r, ore_seed);
-    s.started = true; s.in_round = false; s.done = false;
+    s.started = true; s.in_round = false; s.done = false; s.slot_seen.clear();
     s.segs.push_back(Segment());
     event_baseline(s);
     for (int t = 0; t < 2; t++) s.ti_start[t] = s.m.game.teams[t].ti_collected;
@@ -482,6 +501,22 @@ static void advance(Slot& s, const Setup& S, int stretch, bool restart, bool tra
                     sn.kind = 2; sn.bytes = sn.m->approx_bytes();
                     sn.label = "r" + std::to_string(s.m.game.round); sn.base = s.base_kind;
                     s.snap_new.push_back(std::move(sn));
+                }
+                // builder slots: the state when a builder first knows its slot (kind 3 + slot)
+                if (g_slot_mode && s.snap_ok && g_slot_snap_p > 0.f && s.m.game.round + S.K->game_rounds <= fe::MAX_TURNS) {
+                    if (s.slot_seen.size() < s.m.game.ents.size()) s.slot_seen.resize(s.m.game.ents.size(), 0);
+                    for (auto& [u, mem] : s.m.memories) {
+                        if (u >= int(s.m.game.ents.size()) || !s.m.game.ents[u].alive || s.m.game.ents[u].type != fe::BUILDER) continue;
+                        if (mem.my_slot < 0 || s.slot_seen[u]) continue;
+                        s.slot_seen[u] = 1;
+                        if (u01(s.rng) >= g_slot_snap_p) continue;
+                        Snap sn;
+                        sn.m = std::make_shared<const Match>(s.m.snapshot());
+                        sn.kind = 3 + mem.my_slot; sn.bytes = sn.m->approx_bytes();
+                        sn.label = "s" + std::to_string(mem.my_slot) + "r" + std::to_string(s.m.game.round); sn.base = s.base_kind;
+                        s.snap_new.push_back(std::move(sn));
+                        break;                                  // one state a round is enough
+                    }
                 }
                 if (u01(s.rng) < S.value_keep) { sg.rounds.back().keep = -2; cr.keep = true; }
                 if (s.snap_ok && S.K->snap_swing > 0.f && s.m.game.round % S.K->snap_every == 0) {
@@ -1734,6 +1769,8 @@ int main(int argc, char** argv) {
     torch::save(frozen, (run_dir / "frozen.pt").string());
     // builder slots: 8 builder models (fresh, or INIT / FROZEN with _slotK), frozen copies
     g_slot_mode = env_int("BUILDER_SLOTS", 0) != 0;
+    if (const char* v = std::getenv("SLOT_SNAP_SHARE")) g_slot_snap_share = float(std::atof(v));
+    if (const char* v = std::getenv("SLOT_SNAP_P")) g_slot_snap_p = float(std::atof(v));
     const int SLOT_PHASE = std::max(1, env_int("SLOT_PHASE", 500));
     auto slot_path = [](const std::string& base, int k) {
         const std::string b = base.size() > 3 && base.compare(base.size() - 3, 3, ".pt") == 0 ? base.substr(0, base.size() - 3) : base;
@@ -1866,9 +1903,9 @@ int main(int argc, char** argv) {
         // ---- start-state curriculum: new event states, then critic swings
         g_snaps.cap = size_t(K.snap_mb) << 20;
         g_snaps.repeat = K.snap_repeat;
-        long snap_ev_new = 0, snap_sw_new = 0, snap_rd_new = 0;
+        long snap_ev_new = 0, snap_sw_new = 0, snap_rd_new = 0, snap_slot_new = 0;
         for (auto& s : slots) {
-            for (auto& sn : s.snap_new) { (sn.kind == 2 ? snap_rd_new : snap_ev_new)++; g_snaps.add(std::move(sn)); }
+            for (auto& sn : s.snap_new) { (sn.kind >= 3 ? snap_slot_new : sn.kind == 2 ? snap_rd_new : snap_ev_new)++; g_snaps.add(std::move(sn)); }
             s.snap_new.clear();
             if (K.snap_swing <= 0.f) { s.ring.clear(); continue; }
             for (auto& sg : s.segs)
@@ -1897,6 +1934,11 @@ int main(int argc, char** argv) {
                       << " random   saved " << g_snaps.count(0) << " / " << g_snaps.count(1) << " / " << g_snaps.count(2) << " ("
                       << (g_snaps.bytes >> 20) << " of " << K.snap_mb << " MB)   started (all runs) "
                       << g_snaps.started[0] << " / " << g_snaps.started[1] << " / " << g_snaps.started[2] << "   dropped " << g_snaps.dropped << std::endl;
+        if (g_slot_mode) {
+            std::cout << "  " << lfmt::label("slot snaps") << "new " << snap_slot_new << "   saved per slot";
+            for (int k = 0; k < N_SLOTS; k++) std::cout << " " << g_snaps.count(3 + k);
+            std::cout << "   started (slot " << g_active_slot << ") " << g_snaps.started[3 + g_active_slot] << std::endl;
+        }
         if (g_store.skipped > 0) {
             // the store filled up: record a smaller share from the next rollout on, so
             // what is recorded is spread over the whole rollout (not only its start)
