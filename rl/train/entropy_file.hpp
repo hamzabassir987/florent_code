@@ -74,8 +74,8 @@ struct Knobs {
     // others restart from a saved state (event / swing per snap_event / snap_swing,
     // else a random state, captured from training games with probability
     // snap_random_p every snap_every rounds), mirrored when snap_mirror
-    float fresh_share = 1.f, snap_random_p = 0.f;
-    bool snap_mirror = true;
+    float fresh_share = 1.f, snap_random_p = 0.f;   // random mid-game restarts: off (every game starts at round 0)
+    bool snap_mirror = true;                        //   (saved states are mirrored: both sides start even)
     // Ti reward: ti_shaping * (this round's Ti collected by A - by B) / 1000 per
     // round (team A's view; B gets the negative), added to the +-1 result, never taken back
     float ti_shaping = 0.f;
@@ -123,9 +123,6 @@ inline bool read_entropy_file(const std::string& path, Knobs& k) {
         if (key == "snap_repeat") { k.snap_repeat = std::clamp(int(v), 1, 64); return; }
         if (key == "snap_every") { k.snap_every = std::clamp(int(v), 1, 100); return; }
         if (key == "snap_mb") { k.snap_mb = std::max(0, int(v)); return; }
-        if (key == "fresh_share") { k.fresh_share = std::clamp(float(v), 0.f, 1.f); return; }
-        if (key == "snap_random_p") { k.snap_random_p = std::clamp(float(v), 0.f, 1.f); return; }
-        if (key == "snap_mirror") { k.snap_mirror = v != 0; return; }
         if (key == "ti_shaping") { k.ti_shaping = std::max(0.f, float(v)); return; }
         if (key == "builder_slots") { k.builder_slots = v != 0; return; }
         if (key == "slot_phase") { k.slot_phase = std::max(1, int(v)); return; }

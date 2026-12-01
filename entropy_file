@@ -64,15 +64,6 @@ launcher_dest      0.007
 snap_every 20
 snap_mb 1500
 
-# 200-round windows (game_rounds above): the actor sees the round since its
-# window started and the rounds left (the bot holds 0 until round 800, then
-# counts the last 200). fresh_share of the game slots always restart at round 0;
-# the others restart from a random saved state (captured from training games:
-# probability snap_random_p every snap_every rounds), mirrored so both sides
-# start even (one side's units and resources cloned onto the other).
-fresh_share 0.25
-snap_random_p 0.25
-snap_mirror 1
 # Ti reward: ti_shaping * (Ti collected this round by A - by B) / 1000 per round,
 # on top of the +-1 result and never taken back (a 300 Ti lead over the window
 # = 0.3 * ti_shaping); 0 = off
@@ -90,7 +81,8 @@ squeeze_share 0.15
 #   slot_phase: counted iterations a phase (an iteration counts when the learning
 #     slot made >= slot_min recorded decisions)
 #   slot_snap_p: chance to keep the state when a builder first knows its slot
-#   slot_snap_share: share of the saved-state starts from the learning slot's states
+#   slot_snap_share: share of the training games that start from the learning slot's
+#     spawn states (mirrored: both sides even); the rest start at round 0
 builder_slots 1
 slot_phase 400
 slot_min 200

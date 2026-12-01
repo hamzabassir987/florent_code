@@ -387,7 +387,7 @@ static float g_slot_snap_share = 0.5f, g_slot_snap_p = 0.5f;   // entropy_file s
 static bool start_from_snapshot(Slot& s, const Setup& S) {
     if (!s.snap_ok) return false;
     // builder slots: a share of the saved-state starts from the learning slot's spawn states
-    if (g_slot_mode && !s.fresh && std::uniform_real_distribution<float>(0.f, 1.f)(s.rng) < g_slot_snap_share) {
+    if (g_slot_mode && std::uniform_real_distribution<float>(0.f, 1.f)(s.rng) < g_slot_snap_share) {
         std::shared_ptr<const Match> sm; std::string label, base;
         if (g_snaps.take(3 + g_active_slot, s.rng, sm, label, &base)) {
             s.base_kind = base;
