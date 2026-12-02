@@ -2402,7 +2402,9 @@ int main(int argc, char** argv) {
                     auto A = GADV.index_select(0, ix);
                     auto surr = torch::min(ratio * A, torch::clamp(ratio, 1 - CLIP_EPS, 1 + CLIP_EPS) * A).mean();
                     auto H = -(lsm.exp() * lsm).sum(1).mean();
-                    auto loss = -surr - coef * H;
+                    // the entropy term as in the main update: normalised by its own value
+                    // (coef * H / H.detach()), so its pull grows as the policy gets sure
+                    auto loss = -surr - coef * H / (H.detach() + 1e-8);
                     gopt[gk]->zero_grad();
                     loss.backward();
                     clip_grad_norm_fused(gate_params, CLIP_POL);
