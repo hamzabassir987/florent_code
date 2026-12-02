@@ -7,14 +7,31 @@
 using namespace florent_rl;
 
 static Teacher* g_net = nullptr;
+static std::vector<Teacher*> g_nets;   // teacher_load_n handles (builder slot models)
 
 extern "C" {
+int teacher_logits(int p, const float* raw, float* out);
 int teacher_load(const char* path) {
     torch::set_num_threads(1);
     g_net = new Teacher();
     torch::load(*g_net, path, torch::Device(torch::kCPU));
     (*g_net)->eval();
     return 0;
+}
+// several models side by side: returns a handle for teacher_logits_n
+int teacher_load_n(const char* path) {
+    torch::set_num_threads(1);
+    Teacher* n = new Teacher();
+    torch::load(*n, path, torch::Device(torch::kCPU));
+    (*n)->eval();
+    g_nets.push_back(n);
+    return int(g_nets.size()) - 1;
+}
+int teacher_logits_n(int h, int p, const float* raw, float* out) {
+    Teacher* keep = g_net; g_net = g_nets.at(h);
+    const int r = teacher_logits(p, raw, out);
+    g_net = keep;
+    return r;
 }
 int teacher_logit_count(int p) { return policy_logit_count(p); }
 // raw: ACTOR_SPATIAL + ACTOR_SCALARS encoder values; out: policy_logit_count(p) floats
