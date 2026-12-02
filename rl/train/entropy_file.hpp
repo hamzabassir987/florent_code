@@ -86,6 +86,7 @@ struct Knobs {
     // knows its slot; slot_snap_share: share of saved-state starts from the learning
     // slot's states. All but builder_slots apply live.
     bool builder_slots = false;
+    bool turret_destruct = true;   // turret self-destruct decisions on / off (live)
     int slot_phase = 400, slot_min = 200;
     float slot_snap_p = 0.5f, slot_snap_share = 0.5f;
 };
@@ -125,6 +126,7 @@ inline bool read_entropy_file(const std::string& path, Knobs& k) {
         if (key == "snap_mb") { k.snap_mb = std::max(0, int(v)); return; }
         if (key == "ti_shaping") { k.ti_shaping = std::max(0.f, float(v)); return; }
         if (key == "builder_slots") { k.builder_slots = v != 0; return; }
+        if (key == "turret_destruct") { k.turret_destruct = v != 0; return; }
         if (key == "slot_phase") { k.slot_phase = std::max(1, int(v)); return; }
         if (key == "slot_min") { k.slot_min = std::max(0, int(v)); return; }
         if (key == "slot_snap_p") { k.slot_snap_p = std::clamp(float(v), 0.f, 1.f); return; }

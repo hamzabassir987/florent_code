@@ -320,6 +320,7 @@ int main(int argc, char** argv) {
     for (int it = 1; it <= iters; it++) {
         const auto t_it = std::chrono::steady_clock::now();
         read_entropy_file(KNOB_PATH, K);
+        g_turret_destruct = K.turret_destruct;
         for (auto& m : games) m.game.max_turns = K.game_rounds;
         const bool old_plays = it == 1 && !resumed;
         long agree = 0, compared = 0, nsamples = 0;

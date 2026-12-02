@@ -110,7 +110,7 @@ static void dump_json_int(std::ostream& os, const torch::Tensor& t) {
 
 static void export_student(Student& st, const std::string& path) {
     std::ofstream os(path);
-    os << "{\"format\":\"florent-student-v2\",\"turret_destruct\":1,\"bits\":8,\"amax\":" << ST_AMAX << ",\"logit_shift\":" << ST_LOGIT_SHIFT
+    os << "{\"format\":\"florent-student-v2\",\"turret_destruct\":" << (g_turret_destruct ? 1 : 0) << ",\"bits\":8,\"amax\":" << ST_AMAX << ",\"logit_shift\":" << ST_LOGIT_SHIFT
        << ",\"channels\":" << ST_CH << ",\"hidden\":" << ST_HIDDEN
        << ",\"actor_ch\":" << fe::ACTOR_CH << ",\"scalars\":" << fe::ACTOR_SCALARS << ",\"policies\":[";
     for (int p = 0; p < NUM_POLICIES; p++) {
@@ -309,6 +309,7 @@ int main(int argc, char** argv) {
 
     for (int it = 1; it <= iters; it++) {
         read_entropy_file(KNOB_PATH, K);
+        g_turret_destruct = K.turret_destruct;
         for (auto& m : games) m.game.max_turns = K.game_rounds;
         bool teacher_plays = it == 1 && !resumed;
         std::vector<Sample> data;                // full positions: only for the calibration / the exactness vectors

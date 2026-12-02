@@ -54,6 +54,10 @@ builder_attack     0.007
 builder_heal       0.007
 builder_msg        0.007
 gunner_mode        0.03
+
+# turret_destruct: 0 turns turret self-destruct off (spikes / launchers never ask;
+# a student distilled with 0 never self-destructs in the bot)
+turret_destruct 0
 sentinel_mode      0.007
 launcher_mode      0.007
 launcher_bot       0.007

@@ -1848,6 +1848,7 @@ int main(int argc, char** argv) {
         K.critic_lr = sched_lr;
         read_entropy_file(KNOB_PATH, K);
         g_slot_snap_share = K.slot_snap_share; g_slot_snap_p = K.slot_snap_p;   // live
+        g_turret_destruct = K.turret_destruct;
         opt_pol.set_lr(K.actor_lr);
         opt_val.set_lr(K.critic_lr);
         if (g_slot_mode) {

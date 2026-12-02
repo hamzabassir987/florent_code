@@ -112,6 +112,7 @@ bool crossing_launcher(int lx, int ly, const Targets* tg);
 // self-destruct: head HG_MODE with only {0 keep, 1 self-destruct} legal.
 constexpr int DESTRUCT_PERIOD = 5;
 bool destruct_turn(const fe::Game& g, int actor, bool first_turn);
+extern bool g_turret_destruct;   // false: no turret ever self-destructs (entropy_file turret_destruct)
 Decision decide_destruct(const float* gunner_logits, const Chooser& choose);
 
 // Does the unit have any legal action besides waiting? (if not: no forward)

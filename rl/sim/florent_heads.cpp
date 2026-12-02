@@ -417,7 +417,9 @@ bool spike_action(const Game& g, int a, Candidate& out, bool first_turn) {
     return false;
 }
 
+bool g_turret_destruct = true;
 bool destruct_turn(const Game& g, int a, bool first_turn) {
+    if (!g_turret_destruct) return false;    // turned off (entropy_file turret_destruct 0)
     const Entity& e = g.ents[a];
     if (e.type != SPIKE && e.type != LAUNCHER) return false;
     if ((g.round + e.id) % DESTRUCT_PERIOD != 0) return false;
