@@ -45,6 +45,9 @@ int main(int argc, char** argv) {
                     const int P2 = fe::PATCH * fe::PATCH, c0 = fe::HALF * fe::PATCH + fe::HALF;
                     int8_t plan4[4]; plan4_from_obs(o.data(), plan4);
                     int broken = 0; for (int i = 0; i < P2; i++) broken += sp[fe::C_ROUTE * P2 + i] == 3;
+                    std::cout << "    has_choice " << has_choice(m.game, u, plan4) << " moves";
+                    for (int d = 0; d <= 8; d++) std::cout << (m.game.can_move(u, d) == fe::OK ? "1" : "0");
+                    std::cout << " mcd " << e.mcd << " acd " << e.acd;
                     std::cout << "    broken route cells in patch " << broken;
                     for (int i = 0; i < 4; i++) {
                         const int d = CARD4[i], x = e.x + fe::DX[d], y = e.y + fe::DY[d];
