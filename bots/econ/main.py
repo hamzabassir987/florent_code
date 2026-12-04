@@ -93,6 +93,21 @@ ROUND_SCALAR = 9                     # actor scalar index of the current round (
 WINDOW = 200
 WINDOW_HOLD = int(os.environ.get("FLORENT_WINDOW_HOLD", str(OFFICIAL_ROUNDS - WINDOW)))   # 800
 CLOCK_SCALAR = 50
+# Capped clock (default): the round input counts 0..CAP_R, stays at CAP_R until
+# CAP_LEFT rounds are left, then continues to CAP_R + CAP_LEFT (a 400-round
+# training game, stretched in the middle); rounds left = CAP_R + CAP_LEFT - round.
+# FLORENT_CLOCK=window: the old window clock (0 until WINDOW_HOLD, then 0..WINDOW).
+CLOCK_MODE = os.environ.get("FLORENT_CLOCK", "cap")
+CAP_R, CAP_LEFT = 100, 300
+
+
+def clock_inputs(r):
+    """(round input, rounds-left input) for official round r."""
+    if CLOCK_MODE == "window":
+        wr = 0 if r < WINDOW_HOLD else min(WINDOW, r - WINDOW_HOLD)
+        return wr, WINDOW - wr
+    wr = min(r, CAP_R) if r < OFFICIAL_ROUNDS - CAP_LEFT else CAP_R + (r - (OFFICIAL_ROUNDS - CAP_LEFT))
+    return wr, CAP_R + CAP_LEFT - wr
 _STATUS_SHOWN = False
 ANTI_STUCK = int(os.environ.get("FLORENT_ANTI_STUCK", "2"))   # 0: off
 _OPPOSITE = {1: 5, 5: 1, 3: 7, 7: 3, 2: 6, 6: 2, 4: 8, 8: 4}
@@ -375,8 +390,8 @@ class Player:
         scalars = list(scalars)
         if getattr(self.student, "nsc", 0) > CLOCK_SCALAR:   # window clock, as the builders
             r = scalars[ROUND_SCALAR]
-            wr = 0 if r < WINDOW_HOLD else min(WINDOW, r - WINDOW_HOLD)
-            scalars[ROUND_SCALAR], scalars[CLOCK_SCALAR] = wr, WINDOW - wr
+            wr, left = clock_inputs(r)
+            scalars[ROUND_SCALAR], scalars[CLOCK_SCALAR] = wr, left
         acts, _ = HEADS.decide_destruct(self.student.logits(HEADS.P_GUNNER, spatial + scalars))
         if acts:                                     # first its "gone" word on the team bus (as Match::act)
             ct = api.ct
@@ -435,8 +450,8 @@ class Player:
         scalars = list(scalars)
         if getattr(self.student, "nsc", 0) > CLOCK_SCALAR:   # window-trained: held at 0, then the last 200 rounds
             r = scalars[ROUND_SCALAR]
-            wr = 0 if r < WINDOW_HOLD else min(WINDOW, r - WINDOW_HOLD)
-            scalars[ROUND_SCALAR], scalars[CLOCK_SCALAR] = wr, WINDOW - wr
+            wr, left = clock_inputs(r)
+            scalars[ROUND_SCALAR], scalars[CLOCK_SCALAR] = wr, left
         else:
             scalars[ROUND_SCALAR] = int(scalars[ROUND_SCALAR] / ROUND_DIV)   # trained on TRAINED_ROUNDS-round games
         raw = spatial + scalars
