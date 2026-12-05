@@ -460,7 +460,7 @@ class Player:
         if gate is not None:
             # sentinel gate: the student's merged head (2 logits after the builder heads);
             # a local float teacher uses its separate gate network (P_SENTINEL)
-            lg = self.student.logits(p, raw)
+            lg = getattr(self.student, "lazy", self.student.logits)(p, raw)   # output rows on demand
             nb = sum(HEADS.HEAD_SIZE[h] for h in HEADS.POLICY_HEADS[HEADS.P_BUILDER])
             nb_old = nb - HEADS.MSG_BITS              # a student from before the intention head
             if len(lg) >= nb + 2:
@@ -479,7 +479,7 @@ class Player:
                 return True
             actions, _, msg = HEADS.decide_turn(api, lg)
         else:
-            actions, _, msg = HEADS.decide_turn(api, lambda: self.student.logits(p, raw), msg_only=not choice)
+            actions, _, msg = HEADS.decide_turn(api, lambda: getattr(self.student, "lazy", self.student.logits)(p, raw), msg_only=not choice)
         if msg is not None:                          # the builder's intention: rides on its next position post
             mem.my_msg = msg
         if PROF is not None:

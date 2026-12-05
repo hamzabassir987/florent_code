@@ -154,6 +154,62 @@ def _pack(q, c):
     return int.from_bytes(array(_U32, buf).tobytes(), sys.byteorder)
 
 
+_ZB = array(_U32, [0]).tobytes()
+_ROWB = PATCH * len(_ZB)
+
+
+def quantize_packed(raw, nsc=ENC_SCALARS):
+    """(xs, scalars): each spatial channel quantized straight into its bordered big int
+    (as _pack(quantize(raw), c)), and the quantized scalars."""
+    P2 = PATCH * PATCH
+    nch = (len(raw) - nsc) // P2
+    head = _ZB * (S + 1)
+    sep = _ZB * 2
+    xs = []
+    for c in range(nch):
+        seg = raw[c * P2:(c + 1) * P2]
+        if not any(seg):
+            xs.append(0)
+            continue
+        k = _QK.get(c, 0)
+        if k == 0:
+            qs = [255 if v else 0 for v in seg]
+        elif k == -1:
+            qs = [0 if v <= 0 else min(AMAX, v * 255 // 100) for v in seg]
+        else:
+            qs = [0 if v <= 0 else min(AMAX, v * k) for v in seg]
+        if not any(qs):
+            xs.append(0)
+            continue
+        b = array(_U32, qs).tobytes()
+        xs.append(int.from_bytes(head + sep.join([b[y * _ROWB:(y + 1) * _ROWB] for y in range(PATCH)]) + head, sys.byteorder))
+    s0 = nch * P2
+    sc = quantize(list(raw[s0:s0 + nsc]), nsc) if nsc else []
+    return xs, sc
+
+
+def _col_pack(cols):
+    """Weight columns -> per input (pos, neg) big ints, slot j = |w[j]| of output j (32-bit slots)."""
+    out = []
+    for col in cols:
+        out.append((int.from_bytes(array(_U32, [w if w > 0 else 0 for w in col]).tobytes(), sys.byteorder),
+                    int.from_bytes(array(_U32, [-w if w < 0 else 0 for w in col]).tobytes(), sys.byteorder)))
+    return out
+
+
+def _col_dot(x, cols, n):
+    """[sum_i x[i] * W[j][i] for j < n] from packed columns (every per-slot sum < 2^32)."""
+    p = q = 0
+    for xi, (cp, cn) in zip(x, cols):
+        if xi:
+            p += xi * cp
+            q += xi * cn
+    nb = 4 * n
+    pa = array(_U32); pa.frombytes(p.to_bytes(nb, sys.byteorder))
+    na = array(_U32); na.frombytes(q.to_bytes(nb, sys.byteorder))
+    return [u - v for u, v in zip(pa, na)]
+
+
 def _finish(g, p, n, shift):
     """clamp(floor((p - n) / 2^shift), 0, 255) per slot, border cleared."""
     ones = g.ones
@@ -211,6 +267,8 @@ class StudentPolicy:
             P["out"] = [[ow[j * self.hidden + i] for i in range(self.hidden)] for j in range(P["n"])]
             P["out_b"] = pd["out_b"]
             P["fcT"] = [list(c) for c in zip(*P["fc"])]
+            P["fcC"] = _col_pack(zip(*P["fc"]))
+            P["outC"] = _col_pack(zip(*P["out"]))
             P["stem_g"] = self._groups(P["stem"])
             for b in range(LAYERS):
                 P[f"pwg{b}"] = self._groups(P[f"pw{b}"])
@@ -261,10 +319,14 @@ class StudentPolicy:
         return [([(ci, w) for ci, w in enumerate(row) if w > 0], [(ci, -w) for ci, w in enumerate(row) if w < 0]) for row in W]
 
     def features(self, policy, q):
+        nch = (len(q) - self.nsc) // (PATCH * PATCH)
+        s0 = nch * PATCH * PATCH
+        return self.features_x(policy, [_pack(q, c) for c in range(nch)], list(q[s0:s0 + self.nsc]))
+
+    def features_x(self, policy, xs, sc):
+        """Hidden layer from the packed input channels xs and the quantized scalars sc."""
         P = self.pol[policy]
         sh = P["shifts"]
-        nch = (len(q) - self.nsc) // (PATCH * PATCH)
-        xs = [_pack(q, c) for c in range(nch)]
         g = G0
         h = self._pointwise(g, xs, P["stem_g"], P["stem_b"], sh[0])
         for blk in range(LAYERS // 2):
@@ -276,41 +338,42 @@ class StudentPolicy:
             for b in (2 * blk, 2 * blk + 1):
                 t = self._pointwise(g, h, P[f"pwg{b}"], P[f"pwb{b}"], sh[1 + 2 * b])
                 h = self._depthwise(g, t, hb if b % 2 else None, P[f"dw{b}"], P[f"dwb{b}"], sh[2 + 2 * b])
-        centre = [(v >> (g.centre * BITS)) & SLOT for v in h]
-        s0 = nch * PATCH * PATCH
-        f = centre + list(q[s0:s0 + self.nsc])
-        acc = list(P["fc_b"])
-        fcT = P["fcT"]
-        for i, fi in enumerate(f):
-            if fi:
-                col = fcT[i]
-                acc = [a + fi * w for a, w in zip(acc, col)]
+        cs = g.centre * BITS
+        f = [(v >> cs) & SLOT for v in h] + sc
         s9 = sh[-1]
-        return [0 if v < 0 else (AMAX if v > AMAX else v) for v in (a >> s9 for a in acc)]
+        out = []
+        for bias, d in zip(P["fc_b"], _col_dot(f, P["fcC"], self.hidden)):
+            v = (bias + d) >> s9
+            out.append(0 if v < 0 else (AMAX if v > AMAX else v))
+        return out
+
+    def _out_all(self, P, hid):
+        return [b + d for b, d in zip(P["out_b"], _col_dot(hid, P["outC"], P["n"]))]
 
     def logits_int(self, policy, q, indices=None):
         """Integer logits (all, or only `indices`)."""
         P = self.pol[policy]
-        hid = self.features(policy, q)
-        rows = range(P["n"]) if indices is None else indices
-        out = []
-        for j in rows:
-            acc = P["out_b"][j]
-            for i, w in enumerate(P["out"][j]):
-                if w and hid[i]:
-                    acc += w * hid[i]
-            out.append(acc)
-        return out
+        out = self._out_all(P, self.features(policy, q))
+        return out if indices is None else [out[j] for j in indices]
 
-    def logits(self, policy, raw):
-        """Float logits for the head decoder (integer / 2^logit_shift, exactly representable)."""
-        d = float(1 << self.logit_shift)
+    def _raw_in(self, raw):
         P2 = PATCH * PATCH
         nch = (len(raw) - ENC_SCALARS) // P2
         if nch != self.actor_ch or self.nsc != ENC_SCALARS:   # an older student: the channels / scalars it saw (appended last)
             s0 = nch * P2
             raw = list(raw[:self.actor_ch * P2]) + list(raw[s0:s0 + self.nsc])
-        return [v / d for v in self.logits_int(policy, quantize(raw, self.nsc))]
+        return raw
+
+    def lazy(self, policy, raw):
+        """Float logits (kept for main.py; computes the full row)."""
+        return self.logits(policy, raw)
+
+    def logits(self, policy, raw):
+        """Float logits for the head decoder (integer / 2^logit_shift, exactly representable)."""
+        xs, sc = quantize_packed(self._raw_in(raw), self.nsc)
+        P = self.pol[policy]
+        d = float(1 << self.logit_shift)
+        return [v / d for v in self._out_all(P, self.features_x(policy, xs, sc))]
 
 
 def reference_logits(model, policy, q):
