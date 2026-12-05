@@ -76,39 +76,30 @@ def _tdiv(a, b):
     return a // b if a >= 0 else -((-a) // b)
 
 
+_QK = {C_STALE: 1, C_VISIT: 1, C_ATTR_STALE: 1, C_ATTR_STALE + 1: 1, C_HP: -1, C_HP + 1: -1,
+       C_HIT: 25, C_PATH: 32, C_ROUTE: 64, C_NEED: 4, C_ECORE: 127, C_WALK: 4}
+_QK.update({C_RAY + i: 8 for i in range(11)})
+
+
 def quantize(raw, nsc=ENC_SCALARS):
     """Raw ints (spatial channel-major, then nsc scalars) -> 0..255 (as quantize_actor in C++;
     nsc = 50: the layout before v2)."""
     P2 = PATCH * PATCH
-    q = [0] * len(raw)
     nch = (len(raw) - nsc) // P2              # the input's channel count
+    q = []
     for c in range(nch):
-        base = c * P2
-        for i in range(P2):
-            v = raw[base + i]
-            if not v:
-                continue
-            if c in (C_STALE, C_VISIT, C_ATTR_STALE, C_ATTR_STALE + 1):
-                o = v
-            elif c in (C_HP, C_HP + 1):
-                o = _tdiv(v * 255, 100)
-            elif c == C_HIT:
-                o = v * 25
-            elif c == C_PATH:
-                o = v * 32
-            elif C_RAY <= c < C_RAY + 11:   # the 11 ray channels
-                o = v * 8
-            elif c == C_ROUTE:
-                o = v * 64
-            elif c == C_NEED:
-                o = v * 4
-            elif c == C_ECORE:
-                o = v * 127
-            elif c == C_WALK:
-                o = v * 4
-            else:
-                o = 255
-            q[base + i] = 0 if o < 0 else (AMAX if o > AMAX else o)
+        seg = raw[c * P2:(c + 1) * P2]
+        if not any(seg):
+            q += seg
+            continue
+        k = _QK.get(c, 0)
+        if k == 0:                            # presence: 255
+            q += [255 if v else 0 for v in seg]
+        elif k == -1:                         # hp: v * 255 / 100 (truncating)
+            q += [0 if v <= 0 else min(AMAX, v * 255 // 100) for v in seg]
+        else:
+            q += [0 if v <= 0 else min(AMAX, v * k) for v in seg]
+    q += [0] * nsc
     s0 = nch * P2
     v2 = nsc > LEGACY_SCALARS
     for i in range(nsc):
